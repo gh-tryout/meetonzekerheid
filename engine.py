@@ -1,8 +1,9 @@
 """GUM uncertainty propagation for one explicit measurement model.
 
 The calculation follows the first-order law of propagation and the
-Welch–Satterthwaite formula. A Monte Carlo option draws the same
-uncorrelated inputs and evaluates the model on those draws.
+Welch–Satterthwaite formula. Entered correlations are included in the
+combined variance. A Monte Carlo option draws the same inputs, with those
+correlations, and evaluates the model on those draws.
 """
 
 from __future__ import annotations
@@ -125,6 +126,16 @@ class Contribution:
     share: float
     conversion: str
     comment: str
+    entered_value: str = ""
+    entered_uncertainty: str = ""
+
+
+@dataclass
+class CorrelationTerm:
+    left: str
+    right: str
+    coefficient: float
+    contribution: float
 
 
 @dataclass
@@ -138,6 +149,7 @@ class Budget:
     expanded: float
     confidence: float
     contributions: list[Contribution] = field(default_factory=list)
+    correlation_terms: list[CorrelationTerm] = field(default_factory=list)
 
     @property
     def relative(self) -> float | None:
@@ -440,7 +452,41 @@ def richest_column(frame: pd.DataFrame) -> str:
     return scored[0][1]
 
 
-def evaluate(model: ParsedModel, quantities: list[QuantityInput], confidence: float = 0.95) -> Budget:
+def build_correlation_matrix(
+    names: list[str],
+    correlations: dict[tuple[str, str], float] | None = None,
+) -> np.ndarray:
+    """Return a correlation matrix in ``names`` order, or identity when nothing is entered."""
+    size = len(names)
+    matrix = np.eye(size)
+    if not correlations or size < 2:
+        return matrix
+    index = {name: position for position, name in enumerate(names)}
+    seen: dict[tuple[int, int], float] = {}
+    for pair, value in correlations.items():
+        left, right = pair
+        if left not in index or right not in index or left == right:
+            continue
+        if not math.isfinite(value) or abs(value) > 1:
+            raise FormulaError(f"de correlatie tussen {left} en {right} moet tussen -1 en 1 liggen")
+        key = (index[left], index[right]) if index[left] < index[right] else (index[right], index[left])
+        if key in seen and abs(seen[key] - value) > 1e-12:
+            raise FormulaError(f"de correlatie tussen {names[key[0]]} en {names[key[1]]} is twee keer ingevoerd")
+        seen[key] = float(value)
+    for (row, column), value in seen.items():
+        matrix[row, column] = value
+        matrix[column, row] = value
+    if float(np.linalg.eigvalsh(matrix).min()) < -1e-8:
+        raise FormulaError("deze correlaties kunnen niet samen voorkomen")
+    return matrix
+
+
+def evaluate(
+    model: ParsedModel,
+    quantities: list[QuantityInput],
+    confidence: float = 0.95,
+    correlations: dict[tuple[str, str], float] | None = None,
+) -> Budget:
     if not 0 < confidence < 1:
         raise FormulaError("het betrouwbaarheidsniveau moet tussen 0 en 1 liggen")
     by_name = {item.name: item for item in quantities}
@@ -470,15 +516,26 @@ def evaluate(model: ParsedModel, quantities: list[QuantityInput], confidence: fl
                 share=0.0,
                 conversion=conversion,
                 comment=item.comment,
+                entered_value=item.value_expression,
+                entered_uncertainty=item.uncertainty_expression,
             )
         )
 
-    combined = math.sqrt(sum(item.product**2 for item in contributions))
+    matrix = build_correlation_matrix(model.quantities, correlations)
+    products = np.array([item.product for item in contributions], dtype=float)
+    variance = float(products @ matrix @ products) if products.size else 0.0
+    if variance < 0:
+        if variance > -1e-9:
+            variance = 0.0
+        else:
+            raise FormulaError("de correlaties maken de variantie negatief")
+    combined = math.sqrt(variance)
     nu_eff = _welch_satterthwaite(combined, contributions)
     k = _coverage_factor(confidence, nu_eff)
-    if combined > 0:
-        for item in contributions:
-            item.share = 100.0 * (item.product**2) / combined**2
+    if variance > 0:
+        coupled = matrix @ products
+        for item, product, extra in zip(contributions, products, coupled):
+            item.share = 100.0 * float(product * extra) / variance
 
     output_nominal = _as_float(model.expression.subs({sympy.Symbol(name): value for name, value in nominals.items()}))
     return Budget(
@@ -491,6 +548,7 @@ def evaluate(model: ParsedModel, quantities: list[QuantityInput], confidence: fl
         expanded=k * combined,
         confidence=confidence,
         contributions=contributions,
+        correlation_terms=_correlation_terms(model.quantities, products, matrix),
     )
 
 
@@ -553,10 +611,17 @@ def sweep(
     confidence: float = 0.95,
     count: int = 101,
     points: list[float] | None = None,
+    correlations: dict[tuple[str, str], float] | None = None,
+    what: str = "waarde",
 ) -> SweepCurve:
-    """Recompute the model and its expanded uncertainty along one input."""
+    """Recompute the model and its expanded uncertainty along one input.
+
+    what is "waarde" to move the nominal, or "onzekerheid" to move the
+    entered uncertainty or half-width while the nominal stays put.
+    """
     if variable not in {item.name for item in quantities}:
         raise FormulaError(f"{variable} hoort niet bij dit model")
+    _require_sweep_target(quantities, variable, what)
     if points is None and count < 2:
         raise FormulaError("het bereik heeft minstens twee punten nodig")
     if not math.isfinite(start) or not math.isfinite(stop):
@@ -570,14 +635,22 @@ def sweep(
     expanded: list[float] = []
     skipped = 0
     for point in sequence:
-        varied = [
-            replace(item, value_expression=repr(float(point)), use_mean_as_value=False)
-            if item.name == variable
-            else item
-            for item in quantities
-        ]
+        if what == "onzekerheid":
+            varied = [
+                replace(item, uncertainty_expression=repr(float(point)))
+                if item.name == variable
+                else item
+                for item in quantities
+            ]
+        else:
+            varied = [
+                replace(item, value_expression=repr(float(point)), use_mean_as_value=False)
+                if item.name == variable
+                else item
+                for item in quantities
+            ]
         try:
-            budget = evaluate(model, varied, confidence)
+            budget = evaluate(model, varied, confidence, correlations)
         except FormulaError:
             skipped += 1
             continue
@@ -593,6 +666,218 @@ def sweep(
         expanded=expanded,
         skipped=skipped,
     )
+
+
+def uncertainty_function_latex(
+    model: ParsedModel,
+    quantities: list[QuantityInput],
+    variable: str,
+    confidence: float = 0.95,
+    correlations: dict[tuple[str, str], float] | None = None,
+    what: str = "waarde",
+) -> str:
+    """Latex for the expanded uncertainty as a function of one input."""
+    if variable not in {item.name for item in quantities}:
+        raise FormulaError(f"{variable} hoort niet bij dit model")
+    _require_sweep_target(quantities, variable, what)
+    expression, degrees = _expanded_uncertainty_expression(
+        model, quantities, variable, confidence, correlations, what
+    )
+    output = sympy.latex(sympy.Symbol(model.output))
+    argument = sympy.latex(sympy.Symbol(variable))
+    left = rf"U_{{{output}}}\!\left({argument}\right)"
+    if degrees is None:
+        return rf"{left} = {_formula_latex(expression)}"
+    return (
+        r"\begin{aligned}"
+        rf"{left} &= k \, {_formula_latex(expression)} \\"
+        rf"\nu_{{\mathrm{{eff}}}}\!\left({argument}\right) &= {_formula_latex(degrees)}"
+        r"\end{aligned}"
+    )
+
+
+def _require_sweep_target(quantities: list[QuantityInput], variable: str, what: str) -> None:
+    if what not in {"waarde", "onzekerheid"}:
+        raise FormulaError("kies waarde of onzekerheid om te variëren")
+    if what != "onzekerheid":
+        return
+    item = next(entry for entry in quantities if entry.name == variable)
+    if item.kind == "A":
+        raise FormulaError(
+            f"de onzekerheid van {variable} komt uit de type A-meting en kan niet apart worden gevarieerd"
+        )
+
+
+def _expanded_uncertainty_expression(
+    model: ParsedModel,
+    quantities: list[QuantityInput],
+    variable: str,
+    confidence: float,
+    correlations: dict[tuple[str, str], float] | None,
+    what: str = "waarde",
+) -> tuple[sympy.Expr, sympy.Expr | None]:
+    by_name = {item.name: item for item in quantities}
+    nominals = _symbolic_nominals(model.quantities, by_name, variable, as_symbol=what != "onzekerheid")
+    standards: list[sympy.Expr] = []
+    sensitivities: list[sympy.Expr] = []
+    degrees: list[float] = []
+    for name in model.quantities:
+        override = sympy.Symbol(variable) if what == "onzekerheid" and name == variable else None
+        standard, dof = _symbolic_standard_uncertainty(by_name[name], nominals, override)
+        derivative = sympy.diff(model.expression, sympy.Symbol(name))
+        sensitivity = derivative.subs(_symbol_map(nominals))
+        standards.append(_as_expr(standard))
+        sensitivities.append(_as_expr(sensitivity))
+        degrees.append(dof)
+    products = [_as_expr(sensitivity * standard) for sensitivity, standard in zip(sensitivities, standards)]
+    matrix = build_correlation_matrix(model.quantities, correlations)
+    variance = sympy.Integer(0)
+    for row, left in enumerate(products):
+        for column, right in enumerate(products):
+            coefficient = matrix[row, column]
+            if coefficient == 0:
+                continue
+            variance += left * right * sympy.nsimplify(coefficient, rational=True)
+    variance = sympy.simplify(_rationals(variance))
+    if variance == 0:
+        return sympy.Integer(0), None
+    if variance.is_number and float(variance) < 0:
+        raise FormulaError("de onzekerheid is voor deze invoer niet te schrijven")
+    combined = _absolute_squares(sympy.simplify(sympy.sqrt(sympy.together(variance))))
+    nu = _symbolic_welch(combined, products, degrees)
+    if nu.free_symbols:
+        return combined, sympy.simplify(nu)
+    coverage = _coverage_factor(confidence, math.inf if nu == sympy.oo else float(nu))
+    return _scaled(combined, coverage), None
+
+
+def _symbolic_nominals(
+    names: list[str],
+    by_name: dict[str, QuantityInput],
+    variable: str,
+    as_symbol: bool = True,
+) -> dict[str, sympy.Expr]:
+    """Nominal values. The swept input stays a symbol when its value is varied."""
+    pending = {name: by_name[name] for name in names}
+    resolved: dict[str, sympy.Expr] = {}
+    if as_symbol and variable in pending:
+        resolved[variable] = sympy.Symbol(variable)
+        del pending[variable]
+    for _ in range(len(names) + 1):
+        if not pending:
+            return resolved
+        progress = False
+        for name, item in list(pending.items()):
+            parsed = parse_expression(_nominal_expression(item))
+            symbols = {str(symbol) for symbol in parsed.free_symbols}
+            if name in symbols:
+                raise FormulaError(f"de waarde van {name} mag niet van zichzelf afhangen")
+            unknown = symbols - set(names)
+            if unknown:
+                raise FormulaError(
+                    f"de waarde van {name} gebruikt onbekende grootheden: " + ", ".join(sorted(unknown))
+                )
+            if any(symbol in pending for symbol in symbols):
+                continue
+            resolved[name] = _as_expr(parsed.subs(_symbol_map(resolved)))
+            del pending[name]
+            progress = True
+        if not progress:
+            break
+    joined = ", ".join(sorted(pending))
+    raise FormulaError(f"de waarden van {joined} verwijzen kringvormig naar elkaar")
+
+
+def _symbolic_standard_uncertainty(
+    item: QuantityInput,
+    nominals: dict[str, sympy.Expr],
+    raw_override: sympy.Expr | None = None,
+) -> tuple[sympy.Expr, float]:
+    if item.kind == "A":
+        summary = _type_a_summary(item)
+        return sympy.Float(summary.standard_uncertainty), float(summary.degrees_of_freedom)
+    if item.distribution not in DISTRIBUTIONS:
+        raise FormulaError(f"onbekende verdeling voor {item.name}")
+    if raw_override is None:
+        raw_text = item.uncertainty_expression.strip()
+        if not raw_text:
+            raise FormulaError(f"vul de onzekerheid van {item.name} in")
+        prepared = prepare_uncertainty_expression(raw_text, item.name)
+        raw = _as_expr(parse_expression(prepared).subs(_symbol_map(nominals)))
+    else:
+        raw = _as_expr(raw_override)
+    allowed = {symbol for value in nominals.values() for symbol in value.free_symbols}
+    if raw_override is not None:
+        allowed.add(sympy.Symbol(item.name))
+    extra = raw.free_symbols - allowed
+    if extra:
+        names = ", ".join(sorted(str(symbol) for symbol in extra))
+        raise FormulaError(f"de onzekerheid van {item.name} gebruikt onbekende grootheden: {names}")
+    if raw.is_number:
+        value = float(raw)
+        if value < 0:
+            raise FormulaError(f"de onzekerheid van {item.name} mag niet negatief zijn")
+    if item.distribution == "Normaal":
+        if item.coverage_factor <= 0:
+            raise FormulaError(f"k van {item.name} moet positief zijn")
+        return raw / sympy.nsimplify(item.coverage_factor, rational=True), item.degrees_of_freedom
+    if item.distribution == "Rechthoekig":
+        return raw / sympy.sqrt(3), item.degrees_of_freedom
+    return raw / sympy.sqrt(6), item.degrees_of_freedom
+
+
+def _symbolic_welch(combined: sympy.Expr, products: list[sympy.Expr], degrees: list[float]) -> sympy.Expr:
+    if combined == 0:
+        return sympy.oo
+    denominator = sympy.Integer(0)
+    for product, dof in zip(products, degrees):
+        if math.isinf(dof) or product == 0:
+            continue
+        if dof <= 0:
+            raise FormulaError("vrijheidsgraden moeten positief zijn")
+        denominator += _as_expr(product)**4 / sympy.nsimplify(dof, rational=True)
+    denominator = sympy.simplify(_rationals(denominator))
+    if denominator == 0:
+        return sympy.oo
+    return sympy.simplify(_rationals(combined**4 / denominator))
+
+
+def _symbol_map(nominals: dict[str, sympy.Expr]) -> dict[sympy.Symbol, sympy.Expr]:
+    return {sympy.Symbol(name): value for name, value in nominals.items()}
+
+
+def _as_expr(value) -> sympy.Expr:
+    if isinstance(value, sympy.Expr):
+        return sympy.simplify(value)
+    return sympy.sympify(value)
+
+
+def _rationals(expression: sympy.Expr) -> sympy.Expr:
+    return expression.replace(
+        lambda item: isinstance(item, sympy.Float),
+        lambda item: sympy.nsimplify(item, rational=True, tolerance=1e-9),
+    )
+
+
+def _absolute_squares(expression: sympy.Expr) -> sympy.Expr:
+    for symbol in list(expression.free_symbols):
+        expression = expression.xreplace({sympy.sqrt(symbol**2): sympy.Abs(symbol)})
+    return expression
+
+
+def _scaled(expression: sympy.Expr, factor: float) -> sympy.Expr:
+    if expression == 0 or factor == 1:
+        return expression
+    number = sympy.Float(f"{factor:.6g}")
+    if not expression.free_symbols:
+        return sympy.Float(f"{(factor * float(expression)):.6g}")
+    return sympy.Mul(number, expression, evaluate=False)
+
+
+def _formula_latex(expression: sympy.Expr) -> str:
+    if expression == sympy.oo:
+        return r"\infty"
+    return _REDUNDANT_FRACTION.sub(r"\\frac{1}", sympy.latex(expression))
 
 
 def _resolve_nominals(names: list[str], by_name: dict[str, QuantityInput]) -> dict[str, float]:
@@ -686,11 +971,11 @@ def _standard_uncertainty(
         if item.coverage_factor <= 0:
             raise FormulaError(f"k van {item.name} moet positief zijn")
         standard = raw / item.coverage_factor
-        conversion = f"{_plain(raw)} / { _plain(item.coverage_factor)}"
+        conversion = f"{_entry_label(raw_text, raw)} / {_plain(item.coverage_factor)}"
         return standard, item.degrees_of_freedom, "Normaal", conversion
     if item.distribution == "Rechthoekig":
-        return raw / math.sqrt(3), item.degrees_of_freedom, "Rechthoekig", f"{_plain(raw)} / √3"
-    return raw / math.sqrt(6), item.degrees_of_freedom, "Driehoekig", f"{_plain(raw)} / √6"
+        return raw / math.sqrt(3), item.degrees_of_freedom, "Rechthoekig", f"{_entry_label(raw_text, raw)} / √3"
+    return raw / math.sqrt(6), item.degrees_of_freedom, "Driehoekig", f"{_entry_label(raw_text, raw)} / √6"
 
 
 def _sensitivity(expression: sympy.Expr, name: str, nominals: dict[str, float]) -> tuple[float, str]:
@@ -749,8 +1034,9 @@ def monte_carlo(
     confidence: float = 0.95,
     trials: int = 100_000,
     seed: int = 1,
+    correlations: dict[tuple[str, str], float] | None = None,
 ) -> MonteCarloResult:
-    """Propagate independent draws through the model and summarize the output."""
+    """Propagate draws through the model and summarize the output."""
     if not 0 < confidence < 1:
         raise FormulaError("het betrouwbaarheidsniveau moet tussen 0 en 1 liggen")
     if trials < 1_000 or trials > 1_000_000:
@@ -764,15 +1050,24 @@ def monte_carlo(
         raise FormulaError("ontbrekende grootheden: " + ", ".join(missing))
 
     nominals = _resolve_nominals(model.quantities, by_name)
+    matrix = build_correlation_matrix(model.quantities, correlations)
     rng = np.random.default_rng(int(seed))
-    columns: list[np.ndarray] = []
+    specs: list[tuple[QuantityInput, float, float, float]] = []
     heavy_tail = False
     for name in model.quantities:
         item = by_name[name]
         standard, dof, _, _ = _standard_uncertainty(item, nominals)
         if (item.kind == "A" or item.distribution == "Normaal") and math.isfinite(dof) and dof <= 2:
             heavy_tail = True
-        columns.append(_draw_quantity(rng, item, nominals[name], standard, dof, trials))
+        specs.append((item, nominals[name], standard, dof))
+    correlated = bool(np.any(np.abs(matrix - np.eye(matrix.shape[0])) > 1e-15)) if matrix.size else False
+    if correlated:
+        columns = _correlated_columns(rng, specs, matrix, trials)
+    else:
+        columns = [
+            _draw_quantity(rng, item, center, standard, dof, trials)
+            for item, center, standard, dof in specs
+        ]
 
     values = _evaluate_draws(model, columns, trials)
     accepted = values[np.isfinite(values)]
@@ -796,6 +1091,130 @@ def monte_carlo(
         counts=counts,
         heavy_tail=heavy_tail,
     )
+
+
+def _correlation_terms(names: list[str], products: np.ndarray, matrix: np.ndarray) -> list[CorrelationTerm]:
+    terms: list[CorrelationTerm] = []
+    for row, left in enumerate(names):
+        for column in range(row + 1, len(names)):
+            coefficient = float(matrix[row, column])
+            if coefficient == 0:
+                continue
+            contribution = 2 * float(products[row]) * float(products[column]) * coefficient
+            terms.append(CorrelationTerm(left, names[column], coefficient, contribution))
+    return terms
+
+
+def _correlated_columns(
+    rng: np.random.Generator,
+    specs: list[tuple[QuantityInput, float, float, float]],
+    matrix: np.ndarray,
+    trials: int,
+) -> list[np.ndarray]:
+    """Draw inputs with the entered Pearson correlation, keeping each distribution."""
+    latent = np.array(matrix, dtype=float, copy=True)
+    transforms = []
+    exact_normal = []
+    for item, center, standard, dof in specs:
+        transforms.append(_margin_from_score(item, center, standard, dof))
+        exact_normal.append(_exact_normal(item, standard, dof))
+    probe_a: np.ndarray | None = None
+    probe_b: np.ndarray | None = None
+    for row in range(latent.shape[0]):
+        for column in range(row + 1, latent.shape[0]):
+            coefficient = float(latent[row, column])
+            if coefficient == 0 or (exact_normal[row] and exact_normal[column]):
+                continue
+            if specs[row][2] == 0 or specs[column][2] == 0:
+                continue
+            if probe_a is None or probe_b is None:
+                probe = np.random.default_rng(20261021)
+                probe_a = probe.standard_normal(20_000)
+                probe_b = probe.standard_normal(20_000)
+            latent[row, column] = latent[column, row] = _match_latent_correlation(
+                coefficient,
+                transforms[row],
+                transforms[column],
+                probe_a,
+                probe_b,
+                specs[row][0].name,
+                specs[column][0].name,
+            )
+    eigenvalues, vectors = np.linalg.eigh(latent)
+    if float(eigenvalues.min()) < -1e-7:
+        raise FormulaError("deze correlaties kunnen niet samen voorkomen bij de gekozen verdelingen")
+    eigenvalues = np.clip(eigenvalues, 0, None)
+    scores = rng.standard_normal((trials, latent.shape[0])) @ (vectors * np.sqrt(eigenvalues)).T
+    return [transform(scores[:, index]) for index, transform in enumerate(transforms)]
+
+
+def _exact_normal(item: QuantityInput, standard: float, degrees_of_freedom: float) -> bool:
+    if standard == 0:
+        return True
+    if item.kind != "A" and item.distribution != "Normaal":
+        return False
+    return not (math.isfinite(degrees_of_freedom) and degrees_of_freedom < 1_000_000)
+
+
+def _margin_from_score(item: QuantityInput, center: float, standard: float, degrees_of_freedom: float):
+    """Map standard normal scores to one input distribution."""
+
+    def transform(scores: np.ndarray) -> np.ndarray:
+        if standard == 0:
+            return np.full(scores.shape, center)
+        if item.kind == "A" or item.distribution == "Normaal":
+            if math.isfinite(degrees_of_freedom) and degrees_of_freedom < 1_000_000:
+                probability = np.clip(stats.norm.cdf(scores), 1e-10, 1 - 1e-10)
+                return center + standard * stats.t.ppf(probability, degrees_of_freedom)
+            return center + standard * scores
+        half_width = standard * math.sqrt(3 if item.distribution == "Rechthoekig" else 6)
+        probability = np.clip(stats.norm.cdf(scores), 1e-10, 1 - 1e-10)
+        if item.distribution == "Rechthoekig":
+            return center + half_width * (2 * probability - 1)
+        return stats.triang.ppf(probability, 0.5, loc=center - half_width, scale=2 * half_width)
+
+    return transform
+
+
+def _match_latent_correlation(
+    target: float,
+    transform_left,
+    transform_right,
+    scores: np.ndarray,
+    extra: np.ndarray,
+    left: str,
+    right: str,
+) -> float:
+    """Find the normal-score correlation whose transformed draws have Pearson correlation ``target``."""
+
+    def achieved(latent: float) -> float:
+        mixed = latent * scores + math.sqrt(max(0.0, 1.0 - latent * latent)) * extra
+        return _pearson(transform_left(scores), transform_right(mixed))
+
+    low = achieved(-1.0)
+    high = achieved(1.0)
+    floor, ceiling = min(low, high), max(low, high)
+    if target < floor - 0.02 or target > ceiling + 0.02:
+        raise FormulaError(
+            f"de correlatie {_plain(target)} tussen {left} en {right} is niet haalbaar voor deze verdelingen"
+        )
+    lo, hi = -1.0, 1.0
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        if achieved(mid) < target:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def _pearson(left: np.ndarray, right: np.ndarray) -> float:
+    if float(np.std(left)) == 0 or float(np.std(right)) == 0:
+        return 0.0
+    value = float(np.corrcoef(left, right)[0, 1])
+    if not math.isfinite(value):
+        return 0.0
+    return value
 
 
 def _draw_quantity(
@@ -864,3 +1283,14 @@ def _series_numeric_count(series: pd.Series) -> int:
 
 def _plain(value: float) -> str:
     return f"{value:.6g}".replace(".", ",")
+
+
+_PLAIN_ENTRY = re.compile(r"^[+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)\s*%?$")
+
+
+def _entry_label(original: str, numeric: float) -> str:
+    """Keep a typed number such as 0,040 instead of reprinting it as 0,04."""
+    text = original.strip()
+    if _PLAIN_ENTRY.fullmatch(text.replace(" ", "")):
+        return text
+    return _plain(numeric)

@@ -21,6 +21,7 @@ from engine import (
     MonteCarloResult,
     ParsedModel,
     QuantityInput,
+    build_correlation_matrix,
     evaluate,
     monte_carlo,
     numeric_column,
@@ -32,6 +33,7 @@ from engine import (
     summarize_direct_stdev,
     summarize_type_a,
     sweep,
+    uncertainty_function_latex,
 )
 
 COLUMNS = [
@@ -90,6 +92,99 @@ QUANTITY_HEADERS = [
     "Vrijheidsgraden",
     "Opmerking",
 ]
+MAX_POINTS = 4
+
+
+def value_column(point: int) -> str:
+    return "waarde" if point == 1 else f"waarde_{point}"
+
+
+def uncertainty_column(point: int) -> str:
+    return "onzekerheid" if point == 1 else f"onzekerheid_{point}"
+
+
+def point_field_names() -> list[str]:
+    names = [column for column in COLUMNS if column != "variabele"]
+    for point in range(2, MAX_POINTS + 1):
+        names.extend((value_column(point), uncertainty_column(point)))
+    return names
+
+
+def point_count() -> int:
+    raw = st.session_state.get("aantal_meetpunten", 1)
+    try:
+        count = int(raw)
+    except (TypeError, ValueError):
+        count = 1
+    return min(MAX_POINTS, max(1, count))
+
+
+def series_key(name: str, point: int) -> str:
+    return f"series_{name}" if point == 1 else f"series_{name}_{point}"
+
+
+def pooled_key(name: str, point: int) -> str:
+    return f"pooled_{name}" if point == 1 else f"pooled_{name}_{point}"
+
+
+def pooled_dof_key(name: str, point: int) -> str:
+    return f"pooled_dof_{name}" if point == 1 else f"pooled_dof_{name}_{point}"
+
+
+def stdev_key(name: str, point: int) -> str:
+    return f"stdev_{name}" if point == 1 else f"stdev_{name}_{point}"
+
+
+def count_key(name: str, point: int) -> str:
+    return f"count_{name}" if point == 1 else f"count_{name}_{point}"
+
+
+def point_bucket(stored: dict, point: int, create: bool = False) -> dict:
+    if point == 1:
+        return stored
+    if create:
+        return stored.setdefault("extra", {}).setdefault(str(point), {})
+    return (stored.get("extra") or {}).get(str(point), {})
+
+
+def quantity_layout(count: int) -> tuple[list[float], list[str], list[tuple[str, str, str]]]:
+    """Column widths, headers and fields. One value and one uncertainty per meetpunt."""
+    description = 3.08 if count == 1 else 2.2
+    value_width = 1.35
+    uncertainty_width = 1.7 if count == 1 else 1.35
+    comment = 3.08 if count == 1 else 2.2
+    headers = ["Variabele", "Omschrijving"]
+    widths = [1.05, description]
+    fields: list[tuple[str, str, str]] = [("omschrijving", "Omschrijving", "area")]
+    for point in range(1, count + 1):
+        label = "Waarde" if count == 1 else f"Waarde {point}"
+        headers.append(label)
+        widths.append(value_width)
+        fields.append((value_column(point), label, "text"))
+    headers.extend(["Eenheid", "Type", "Verdeling"])
+    widths.extend([0.85, 1.1, 1.2])
+    fields.extend(
+        [
+            ("eenheid", "Eenheid", "text"),
+            ("type", "Type", "type"),
+            ("verdeling", "Verdeling", "distribution"),
+        ]
+    )
+    for point in range(1, count + 1):
+        label = "Onzekerheid of halfbreedte" if count == 1 else f"Onzekerheid {point}"
+        headers.append(label)
+        widths.append(uncertainty_width)
+        fields.append((uncertainty_column(point), label, "text"))
+    headers.extend(["k", "Vrijheidsgraden", "Opmerking"])
+    widths.extend([0.65, 1.35, comment])
+    fields.extend(
+        [
+            ("k", "k", "text"),
+            ("vrijheidsgraden", "Vrijheidsgraden", "text"),
+            ("opmerking", "Opmerking", "area"),
+        ]
+    )
+    return widths, headers, fields
 
 
 def main() -> None:
@@ -101,7 +196,7 @@ def main() -> None:
         "voor de waarde, het type, de verdeling en de onzekerheid. "
         "De gecombineerde standaardonzekerheid wordt berekend met de eerstegraads GUM-methode. "
         "Daarnaast kan dezelfde invoer met Monte Carlo worden doorgerekend. "
-        "Grootheden worden als ongecorreleerd behandeld."
+        "Correlaties tussen grootheden kunnen worden ingevoerd en tellen in beide berekeningen mee."
     )
     render_storage()
     render_model()
@@ -111,10 +206,11 @@ def main() -> None:
         return
     rows = render_quantity_table(model)
     render_type_a(rows)
-    budget, error = render_budget(model, rows)
-    monte_carlo_result = render_monte_carlo(model, rows, budget)
+    correlations, correlation_error = render_correlations(model)
+    budget, error = render_budget(model, rows, correlations, correlation_error)
+    monte_carlo_result = render_monte_carlo(model, rows, budget, correlations)
     render_word_button(model, rows, budget, error, monte_carlo_result)
-    render_sweep(model, rows)
+    render_sweep(model, rows, correlations, correlation_error)
 
 
 def init_state() -> None:
@@ -125,6 +221,9 @@ def init_state() -> None:
     st.session_state.setdefault("csv_generation", {})
     st.session_state.setdefault("result_unit", "W")
     st.session_state.setdefault("confidence", 0.95)
+    st.session_state.setdefault("aantal_meetpunten", 1)
+    st.session_state.setdefault("budget_point", 1)
+    st.session_state.setdefault("sweep_what", "Waarde")
 
 
 def reset_quantity_table() -> None:
@@ -138,10 +237,13 @@ def load_example() -> None:
     st.session_state.inputs = {name: dict(values) for name, values in EXAMPLE_INPUTS.items()}
     st.session_state.measurements = {}
     st.session_state.result_unit = "W"
+    st.session_state.aantal_meetpunten = 1
+    st.session_state.budget_point = 1
     st.session_state.formula_generation += 1
     st.session_state.sweep_bounds_for = None
     drop_quantity_widgets()
     clear_type_a_widgets()
+    clear_correlation_widgets()
     assign_quantity_widgets(st.session_state.inputs)
     reset_quantity_table()
 
@@ -153,14 +255,18 @@ def clear_model() -> None:
     st.session_state.result_unit = ""
     st.session_state.save_name = ""
     st.session_state.confidence = 0.95
+    st.session_state.aantal_meetpunten = 1
+    st.session_state.budget_point = 1
     st.session_state.formula_generation += 1
     st.session_state.sweep_bounds_for = None
     st.session_state.sweep_variable = None
+    st.session_state.sweep_what = "Waarde"
     st.session_state.sweep_from = ""
     st.session_state.sweep_to = ""
     st.session_state.measurement_generation = st.session_state.get("measurement_generation", 0) + 1
     drop_quantity_widgets()
     clear_type_a_widgets()
+    clear_correlation_widgets()
     reset_quantity_table()
 
 
@@ -222,49 +328,44 @@ def render_quantity_table(model: ParsedModel) -> list[dict]:
         "k geldt alleen bij een normale verdeling en staat standaard op 2. "
         "De ingevulde onzekerheid wordt dan door k gedeeld. "
         "Bij rechthoekig en driehoekig vul je de halfbreedte a in; de standaardonzekerheid wordt a/√3 of a/√6. "
-        "Bij A worden onzekerheid en vrijheidsgraden berekend. Die cellen zijn blauw en niet aan te passen."
+        "Bij A worden onzekerheid en vrijheidsgraden berekend. Die cellen zijn blauw en niet aan te passen. "
+        "Aantal meetpunten voegt een kolom toe voor elke waarde en elke onzekerheid."
     )
-    header = st.columns(QUANTITY_WIDTHS, gap="small", vertical_alignment="bottom")
-    for column, title in zip(header, QUANTITY_HEADERS):
+    count_box, _rest = st.columns([1.1, 4])
+    with count_box:
+        st.number_input("Aantal meetpunten", min_value=1, max_value=MAX_POINTS, step=1, key="aantal_meetpunten")
+    count = point_count()
+    widths, headers, fields = quantity_layout(count)
+    header = st.columns(widths, gap="small", vertical_alignment="bottom")
+    for column, title in zip(header, headers):
         column.markdown(f"**{title}**")
     rows = []
     for name in model.quantities:
         ensure_quantity_fields(name)
-        rows.append(render_quantity_row(name))
+        rows.append(render_quantity_row(name, fields, widths))
     st.session_state.inputs = {row["variabele"]: _clean_row(row) for row in rows}
-    st.session_state.quantity_base = pd.DataFrame(rows, columns=COLUMNS)
+    st.session_state.quantity_base = pd.DataFrame(rows)
     return rows
 
 
-def render_quantity_row(name: str) -> dict:
-    summary = None
+def render_quantity_row(name: str, fields: list[tuple[str, str, str]], widths: list[float]) -> dict:
+    summaries: dict = {}
     is_type_a = canonical_type(st.session_state[field_key(name, "type")]) == "A"
     method = type_a_method(name)
     use_mean = method != "s" and bool(st.session_state.get(f"mean_{name}", True))
     if is_type_a:
-        summary, _error = type_a_computation(name)
-    locked = calculated_fields(summary, use_mean)
-    cells = st.columns(QUANTITY_WIDTHS, gap="small", vertical_alignment="top")
+        summaries, _errors = type_a_computation(name)
+    locked = locked_point_columns(summaries, use_mean)
+    cells = st.columns(widths, gap="small", vertical_alignment="top")
     cells[0].markdown(
         f"<div style='padding:8px 0'>{quantity_html(name)}</div>",
         unsafe_allow_html=True,
     )
     displayed = {"variabele": name}
-    fields = [
-        ("omschrijving", "Omschrijving", "area"),
-        ("waarde", "Waarde", "text"),
-        ("eenheid", "Eenheid", "text"),
-        ("type", "Type", "type"),
-        ("verdeling", "Verdeling", "distribution"),
-        ("onzekerheid", "Onzekerheid of halfbreedte", "text"),
-        ("k", "k", "text"),
-        ("vrijheidsgraden", "Vrijheidsgraden", "text"),
-        ("opmerking", "Opmerking", "area"),
-    ]
     for cell, (column, label, kind) in zip(cells[1:], fields):
         with cell:
-            if column in locked and summary is not None:
-                value = calculated_text(summary, column)
+            if column in locked:
+                value = calculated_point_text(summaries, column)
                 calculated_cell(value)
             elif column == "k" and not k_is_editable(name):
                 locked_cell("—")
@@ -287,6 +388,15 @@ def render_quantity_row(name: str) -> dict:
                     "" if value is None else str(value)
                 )
         displayed[column] = "" if value is None else str(value)
+    for point in range(1, MAX_POINTS + 1):
+        for column in (value_column(point), uncertainty_column(point)):
+            if column in displayed:
+                continue
+            key = field_key(name, column)
+            if key in st.session_state:
+                displayed[column] = "" if st.session_state[key] is None else str(st.session_state[key])
+            else:
+                displayed[column] = str(st.session_state.inputs.get(name, {}).get(column, "") or "")
     return displayed
 
 
@@ -310,21 +420,42 @@ def locked_cell(text: str) -> None:
     )
 
 
-def calculated_fields(summary, use_mean: bool) -> set[str]:
-    if summary is None:
-        return set()
-    locked = {"onzekerheid", "vrijheidsgraden"}
-    if use_mean:
-        locked.add("waarde")
+def locked_point_columns(summaries: dict, use_mean: bool) -> set[str]:
+    locked: set[str] = set()
+    if any(summary is not None for summary in summaries.values()):
+        locked.add("vrijheidsgraden")
+    for point, summary in summaries.items():
+        if summary is None:
+            continue
+        locked.add(uncertainty_column(point))
+        if use_mean:
+            locked.add(value_column(point))
     return locked
 
 
-def calculated_text(summary, column: str) -> str:
-    if column == "waarde":
+def calculated_point_text(summaries: dict, column: str) -> str:
+    if column == "vrijheidsgraden":
+        texts = []
+        for point in range(1, point_count() + 1):
+            summary = summaries.get(point)
+            if summary is not None:
+                texts.append(fmt(summary.degrees_of_freedom))
+        unique = list(dict.fromkeys(texts))
+        return unique[0] if len(unique) == 1 else " / ".join(unique)
+    point = column_point(column)
+    summary = summaries.get(point)
+    if summary is None:
+        return "—"
+    if column.startswith("waarde"):
         return fmt(summary.mean)
-    if column == "onzekerheid":
-        return fmt(summary.standard_uncertainty)
-    return fmt(summary.degrees_of_freedom)
+    return fmt(summary.standard_uncertainty)
+
+
+def column_point(column: str) -> int:
+    if column in {"waarde", "onzekerheid"}:
+        return 1
+    suffix = column.rsplit("_", 1)[-1]
+    return int(suffix) if suffix.isdigit() else 1
 
 
 def calculated_cell(text: str) -> None:
@@ -375,26 +506,39 @@ def render_type_a_quantity(name: str) -> None:
 
 
 def render_direct_stdev(name: str) -> None:
-    left, right = st.columns(2)
-    with left:
-        st.text_input("Standaardafwijking s", key=f"stdev_{name}")
-    with right:
-        st.text_input("Aantal waarnemingen", key=f"count_{name}")
+    count = point_count()
+    for point in range(1, count + 1):
+        if count > 1:
+            st.markdown(f"**Meetpunt {point}**")
+        left, right = st.columns(2)
+        stdev_label = "Standaardafwijking s" if count == 1 else f"Standaardafwijking s, meetpunt {point}"
+        count_label = "Aantal waarnemingen" if count == 1 else f"Aantal waarnemingen, meetpunt {point}"
+        with left:
+            st.text_input(stdev_label, key=stdev_key(name, point))
+        with right:
+            st.text_input(count_label, key=count_key(name, point))
     st.caption("De standaardonzekerheid is de standaardafwijking gedeeld door de wortel van het aantal waarnemingen.")
-    summary, error = type_a_computation(name)
-    if error:
-        st.error(error)
+    summaries, errors = type_a_computation(name)
+    for point, message in errors.items():
+        if message:
+            prefix = f"Meetpunt {point}: " if count > 1 else ""
+            st.error(prefix + message)
+    ready = [(point, summary) for point, summary in summaries.items() if summary is not None]
+    if not ready:
         return
-    if summary is None:
+    if count == 1:
+        summary = ready[0][1]
+        metrics = st.columns(4)
+        metrics[0].metric("n", f"{summary.count}")
+        metrics[1].metric("standaardafwijking s", fmt(summary.stdev or 0))
+        metrics[2].metric("standaardonzekerheid u", fmt(summary.standard_uncertainty))
+        metrics[3].metric("vrijheidsgraden", fmt(summary.degrees_of_freedom))
         return
-    metrics = st.columns(4)
-    metrics[0].metric("n", f"{summary.count}")
-    metrics[1].metric("standaardafwijking s", fmt(summary.stdev or 0))
-    metrics[2].metric("standaardonzekerheid u", fmt(summary.standard_uncertainty))
-    metrics[3].metric("vrijheidsgraden", fmt(summary.degrees_of_freedom))
+    st.html(type_a_summary_table(ready))
 
 
 def render_series_input(name: str, from_file: bool) -> None:
+    count = point_count()
     if from_file:
         st.download_button(
             "Download voorbeeld-CSV",
@@ -403,31 +547,45 @@ def render_series_input(name: str, from_file: bool) -> None:
             mime="text/csv",
             key=f"sample_csv_{name}",
         )
-        apply_csv_upload(name)
-        filename = str(st.session_state.measurements.get(name, {}).get("filename") or "")
-        if filename:
-            st.caption(f"Bestand: {filename}")
-    st.text_area(
-        "Meetwaarden",
-        key=f"series_{name}",
-        height=140,
-        placeholder="1,98\n2,01\n1,99",
-        help="Eén getal per regel, of gescheiden door spaties of puntkomma's.",
-    )
-    pooled_col, dof_col = st.columns(2)
-    with pooled_col:
-        st.text_input("Pooled estimate s_p", key=f"pooled_{name}", placeholder="optioneel")
-    with dof_col:
-        st.text_input("Vrijheidsgraden van de pooled estimate", key=f"pooled_dof_{name}")
-    st.button("Wis meetwaarden", key=f"clear_series_{name}", on_click=clear_series, args=(name,))
-    summary, error = type_a_computation(name)
-    if error:
-        st.error(error)
+    for point in range(1, count + 1):
+        if count > 1:
+            st.markdown(f"**Meetpunt {point}**")
+        if from_file:
+            apply_csv_upload(name, point)
+            filename = str(point_bucket(st.session_state.measurements.get(name, {}), point).get("filename") or "")
+            if filename:
+                st.caption(f"Bestand: {filename}")
+        series_label = "Meetwaarden" if count == 1 else f"Meetwaarden, meetpunt {point}"
+        pooled_label = "Pooled estimate s_p" if count == 1 else f"Pooled estimate s_p, meetpunt {point}"
+        dof_label = (
+            "Vrijheidsgraden van de pooled estimate"
+            if count == 1
+            else f"Vrijheidsgraden van de pooled estimate, meetpunt {point}"
+        )
+        st.text_area(
+            series_label,
+            key=series_key(name, point),
+            height=140,
+            placeholder="1,98\n2,01\n1,99",
+            help="Eén getal per regel, of gescheiden door spaties of puntkomma's.",
+        )
+        pooled_col, dof_col = st.columns(2)
+        with pooled_col:
+            st.text_input(pooled_label, key=pooled_key(name, point), placeholder="optioneel")
+        with dof_col:
+            st.text_input(dof_label, key=pooled_dof_key(name, point))
+    clear_label = "Wis meetwaarden" if count == 1 else "Wis meetwaarden van alle meetpunten"
+    st.button(clear_label, key=f"clear_series_{name}", on_click=clear_series, args=(name,))
+    summaries, errors = type_a_computation(name)
+    for point, message in errors.items():
+        if message:
+            prefix = f"Meetpunt {point}: " if count > 1 else ""
+            st.error(prefix + message)
     use_mean = st.checkbox("Gebruik het gemiddelde als nominale waarde", value=True, key=f"mean_{name}")
-    pooled_active = bool(str(st.session_state.get(f"pooled_{name}", "")).strip())
+    pooled_active = any(str(st.session_state.get(pooled_key(name, point), "")).strip() for point in range(1, count + 1))
     if pooled_active:
         st.caption("De standaardonzekerheid is s_p gedeeld door de wortel van het aantal waarnemingen.")
-    else:
+    if not pooled_active or any(not str(st.session_state.get(pooled_key(name, point), "")).strip() for point in range(1, count + 1)):
         st.checkbox(
             "Standaardonzekerheid van het gemiddelde (s/√n). Uitvinken gebruikt s zelf.",
             value=True,
@@ -436,32 +594,63 @@ def render_series_input(name: str, from_file: bool) -> None:
     stored = st.session_state.measurements.setdefault(name, {})
     stored["use_mean"] = use_mean
     stored["of_mean"] = bool(st.session_state.get(f"sqrtn_{name}", True))
-    if summary is None:
-        if not error:
+    ready = [(point, summary) for point, summary in summaries.items() if summary is not None]
+    if not ready:
+        if not any(errors.values()):
             st.info("Voer minstens twee meetwaarden in, of één meetwaarde samen met een pooled estimate.")
         return
-    values = stored.get("values") or []
-    metrics = st.columns(5)
-    metrics[0].metric("n", f"{summary.count}")
-    metrics[1].metric("gemiddelde", fmt(summary.mean))
-    metrics[2].metric("standaardafwijking s", "—" if summary.stdev is None else fmt(summary.stdev))
-    metrics[3].metric("standaardonzekerheid u", fmt(summary.standard_uncertainty))
-    metrics[4].metric("vrijheidsgraden", fmt(summary.degrees_of_freedom))
-    if values:
-        st.line_chart(pd.DataFrame({"meetwaarde": values}), height=180)
+    if count == 1:
+        summary = ready[0][1]
+        values = stored.get("values") or []
+        metrics = st.columns(5)
+        metrics[0].metric("n", f"{summary.count}")
+        metrics[1].metric("gemiddelde", fmt(summary.mean))
+        metrics[2].metric("standaardafwijking s", "—" if summary.stdev is None else fmt(summary.stdev))
+        metrics[3].metric("standaardonzekerheid u", fmt(summary.standard_uncertainty))
+        metrics[4].metric("vrijheidsgraden", fmt(summary.degrees_of_freedom))
+        if values:
+            st.line_chart(pd.DataFrame({"meetwaarde": values}), height=180)
+        return
+    st.html(type_a_summary_table(ready, with_mean=True))
+    for point, summary in ready:
+        values = point_bucket(stored, point).get("values") or []
+        if values:
+            st.caption(f"Meetpunt {point}")
+            st.line_chart(pd.DataFrame({"meetwaarde": values}), height=160)
 
 
-def apply_csv_upload(name: str) -> None:
-    generation = st.session_state.csv_generation.get(name, 0)
-    upload = st.file_uploader(
-        "CSV met meetwaarden",
-        type=["csv", "txt"],
-        key=f"csv_{name}_{generation}",
-    )
+def type_a_summary_table(ready: list[tuple[int, object]], with_mean: bool = False) -> str:
+    headers = ["Meetpunt", "n"]
+    if with_mean:
+        headers.append("gemiddelde")
+    headers.extend(["s", "u", "ν"])
+    rows = []
+    for point, summary in ready:
+        cells = [str(point), str(summary.count)]
+        if with_mean:
+            cells.append(html.escape(fmt(summary.mean)))
+        cells.append("—" if summary.stdev is None else html.escape(fmt(summary.stdev)))
+        cells.extend(
+            [
+                html.escape(fmt(summary.standard_uncertainty)),
+                html.escape(fmt(summary.degrees_of_freedom)),
+            ]
+        )
+        rows.append(cells)
+    return "<div style='max-width:720px'>" + html_table(headers, rows) + "</div>"
+
+
+def apply_csv_upload(name: str, point: int = 1) -> None:
+    generation_name = name if point == 1 else f"{name}_{point}"
+    generation = st.session_state.csv_generation.get(generation_name, 0)
+    upload_label = "CSV met meetwaarden" if point == 1 and point_count() == 1 else f"CSV met meetwaarden, meetpunt {point}"
+    upload_key = f"csv_{name}_{generation}" if point == 1 else f"csv_{name}_{point}_{generation}"
+    upload = st.file_uploader(upload_label, type=["csv", "txt"], key=upload_key)
     stored = st.session_state.measurements.setdefault(name, {})
+    bucket = point_bucket(stored, point, create=True)
     if upload is not None:
         token = hashlib.md5(upload.getvalue()).hexdigest()
-        if token != stored.get("upload_token"):
+        if token != bucket.get("upload_token"):
             try:
                 frame = read_measurement_table(upload.getvalue())
                 column = richest_column(frame)
@@ -469,7 +658,7 @@ def apply_csv_upload(name: str) -> None:
             except FormulaError as exc:
                 st.error(str(exc))
             else:
-                stored.update(
+                bucket.update(
                     {
                         "data": upload.getvalue(),
                         "filename": upload.name,
@@ -478,52 +667,57 @@ def apply_csv_upload(name: str) -> None:
                         "upload_token": token,
                     }
                 )
-                st.session_state[f"series_{name}"] = "\n".join(fmt(value) for value in values)
+                st.session_state[series_key(name, point)] = "\n".join(fmt(value) for value in values)
                 st.rerun()
-    if not stored.get("data"):
+    if not bucket.get("data"):
         return
     try:
-        frame = read_measurement_table(stored["data"])
+        frame = read_measurement_table(bucket["data"])
     except FormulaError as exc:
         st.error(str(exc))
         return
     options = [str(column) for column in frame.columns]
     if len(options) < 2:
         return
-    default = stored.get("column") if stored.get("column") in options else options[0]
-    column = st.selectbox("Kolom", options, index=options.index(default), key=f"col_{name}_{generation}")
-    if column != stored.get("applied_column"):
+    default = bucket.get("column") if bucket.get("column") in options else options[0]
+    column_key = f"col_{name}_{generation}" if point == 1 else f"col_{name}_{point}_{generation}"
+    column_label = "Kolom" if point_count() == 1 else f"Kolom, meetpunt {point}"
+    column = st.selectbox(column_label, options, index=options.index(default), key=column_key)
+    if column != bucket.get("applied_column"):
         try:
             values = numeric_column(frame, column)
         except FormulaError as exc:
             st.error(str(exc))
             return
-        stored["column"] = column
-        stored["applied_column"] = column
-        st.session_state[f"series_{name}"] = "\n".join(fmt(value) for value in values)
+        bucket["column"] = column
+        bucket["applied_column"] = column
+        st.session_state[series_key(name, point)] = "\n".join(fmt(value) for value in values)
         st.rerun()
 
 
 def clear_series(name: str) -> None:
-    st.session_state[f"series_{name}"] = ""
-    st.session_state[f"pooled_{name}"] = ""
-    st.session_state[f"pooled_dof_{name}"] = ""
-    st.session_state[f"stdev_{name}"] = ""
-    st.session_state[f"count_{name}"] = ""
     stored = st.session_state.measurements.get(name, {})
-    for key in ("data", "values", "upload_token", "filename", "column", "applied_column", "error"):
-        stored.pop(key, None)
-    stored["series"] = ""
-    stored["pooled"] = ""
-    stored["pooled_dof"] = ""
-    stored["stdev"] = ""
-    stored["count"] = ""
-    stored["pooled_stdev"] = None
-    stored["pooled_degrees"] = None
-    stored["direct_stdev"] = None
-    stored["direct_count"] = None
+    for point in range(1, MAX_POINTS + 1):
+        st.session_state[series_key(name, point)] = ""
+        st.session_state[pooled_key(name, point)] = ""
+        st.session_state[pooled_dof_key(name, point)] = ""
+        st.session_state[stdev_key(name, point)] = ""
+        st.session_state[count_key(name, point)] = ""
+        bucket = point_bucket(stored, point, create=point > 1)
+        for key in ("data", "values", "upload_token", "filename", "column", "applied_column", "error"):
+            bucket.pop(key, None)
+        bucket["series"] = ""
+        bucket["pooled"] = ""
+        bucket["pooled_dof"] = ""
+        bucket["stdev"] = ""
+        bucket["count"] = ""
+        bucket["pooled_stdev"] = None
+        bucket["pooled_degrees"] = None
+        bucket["direct_stdev"] = None
+        bucket["direct_count"] = None
+        generation_name = name if point == 1 else f"{name}_{point}"
+        st.session_state.csv_generation[generation_name] = st.session_state.csv_generation.get(generation_name, 0) + 1
     st.session_state.measurements[name] = stored
-    st.session_state.csv_generation[name] = st.session_state.csv_generation.get(name, 0) + 1
 
 
 def field_key(name: str, column: str) -> str:
@@ -543,6 +737,9 @@ def ensure_quantity_fields(name: str) -> None:
         "vrijheidsgraden": saved.get("vrijheidsgraden", "∞") or "∞",
         "opmerking": saved.get("opmerking", ""),
     }
+    for point in range(2, MAX_POINTS + 1):
+        defaults[value_column(point)] = saved.get(value_column(point), "")
+        defaults[uncertainty_column(point)] = saved.get(uncertainty_column(point), "")
     # Remember what the user typed. Calculated Type A numbers are shown instead,
     # and must not replace those typed values when the cell becomes editable again.
     typed = st.session_state.setdefault("quantity_typed", {}).setdefault(name, {})
@@ -558,18 +755,9 @@ def ensure_quantity_fields(name: str) -> None:
     if st.session_state[field_key(name, "verdeling")] not in DISTRIBUTIONS:
         st.session_state[field_key(name, "verdeling")] = "Normaal"
     stored = st.session_state.measurements.get(name, {})
-    series_key = f"series_{name}"
-    if series_key not in st.session_state:
-        if stored.get("series"):
-            st.session_state[series_key] = str(stored["series"])
-        elif stored.get("values"):
-            st.session_state[series_key] = "\n".join(fmt(float(value)) for value in stored["values"])
-        else:
-            st.session_state[series_key] = ""
-    st.session_state.setdefault(f"pooled_{name}", str(stored.get("pooled") or ""))
-    st.session_state.setdefault(f"pooled_dof_{name}", str(stored.get("pooled_dof") or ""))
-    st.session_state.setdefault(f"stdev_{name}", str(stored.get("stdev") or ""))
-    st.session_state.setdefault(f"count_{name}", str(stored.get("count") or ""))
+    _ensure_type_a_point(name, stored, 1)
+    for point in range(2, MAX_POINTS + 1):
+        _ensure_type_a_point(name, point_bucket(stored, point), point)
     st.session_state.setdefault(f"mean_{name}", bool(stored.get("use_mean", True)))
     st.session_state.setdefault(f"sqrtn_{name}", bool(stored.get("of_mean", True)))
     if f"method_{name}" not in st.session_state:
@@ -585,61 +773,91 @@ def ensure_quantity_fields(name: str) -> None:
         st.session_state[f"method_{name}"] = label
 
 
+def _ensure_type_a_point(name: str, bucket: dict, point: int) -> None:
+    key = series_key(name, point)
+    if key not in st.session_state:
+        if bucket.get("series"):
+            st.session_state[key] = str(bucket["series"])
+        elif bucket.get("values"):
+            st.session_state[key] = "\n".join(fmt(float(value)) for value in bucket["values"])
+        else:
+            st.session_state[key] = ""
+    st.session_state.setdefault(pooled_key(name, point), str(bucket.get("pooled") or ""))
+    st.session_state.setdefault(pooled_dof_key(name, point), str(bucket.get("pooled_dof") or ""))
+    st.session_state.setdefault(stdev_key(name, point), str(bucket.get("stdev") or ""))
+    st.session_state.setdefault(count_key(name, point), str(bucket.get("count") or ""))
+
+
 def type_a_computation(name: str):
     stored = st.session_state.measurements.setdefault(name, {})
     method = type_a_method(name)
     stored["method"] = method
-    try:
-        if method == "s":
-            summary = _direct_type_a_summary(name, stored)
-        else:
-            summary = _series_type_a_summary(name, stored)
-    except FormulaError as exc:
-        stored["error"] = str(exc)
-        if method == "s":
-            stored["direct_stdev"] = None
-            stored["direct_count"] = None
-        else:
-            stored["values"] = []
-            stored["pooled_stdev"] = None
-            stored["pooled_degrees"] = None
-        return None, str(exc)
     stored["use_mean"] = method != "s" and bool(st.session_state.get(f"mean_{name}", True))
     stored["of_mean"] = bool(st.session_state.get(f"sqrtn_{name}", True))
-    stored["error"] = None
-    return summary, None
+    summaries = {}
+    errors = {}
+    for point in range(1, point_count() + 1):
+        bucket = point_bucket(stored, point, create=True)
+        try:
+            if method == "s":
+                summaries[point] = _direct_type_a_summary(name, bucket, point)
+            else:
+                summaries[point] = _series_type_a_summary(name, bucket, point)
+            errors[point] = ""
+        except FormulaError as exc:
+            errors[point] = str(exc)
+            summaries[point] = None
+            if method == "s":
+                bucket["direct_stdev"] = None
+                bucket["direct_count"] = None
+            else:
+                bucket["values"] = []
+                bucket["pooled_stdev"] = None
+                bucket["pooled_degrees"] = None
+    stored["error"] = errors.get(1) or None
+    stored["error_by_point"] = errors
+    return summaries, errors
 
 
-def _direct_type_a_summary(name: str, stored: dict):
-    stdev_text = str(st.session_state.get(f"stdev_{name}", ""))
-    count_text = str(st.session_state.get(f"count_{name}", ""))
-    stdev = optional_number(stdev_text, f"de standaardafwijking van {name}")
-    count = optional_count(count_text, f"het aantal waarnemingen van {name}")
+def _point_label(name: str, point: int) -> str:
+    if point_count() == 1:
+        return name
+    return f"{name}, meetpunt {point}"
+
+
+def _direct_type_a_summary(name: str, stored: dict, point: int):
+    label = _point_label(name, point)
+    stdev_text = str(st.session_state.get(stdev_key(name, point), ""))
+    count_text = str(st.session_state.get(count_key(name, point), ""))
+    stdev = optional_number(stdev_text, f"de standaardafwijking van {label}")
+    count = optional_count(count_text, f"het aantal waarnemingen van {label}")
     stored["stdev"] = stdev_text.strip()
     stored["count"] = count_text.strip()
     if stdev is None or count is None:
-        raise FormulaError(f"vul de standaardafwijking en het aantal waarnemingen van {name} in")
+        raise FormulaError(f"vul de standaardafwijking en het aantal waarnemingen van {label} in")
     summary = summarize_direct_stdev(stdev, count)
     stored["direct_stdev"] = stdev
     stored["direct_count"] = count
+    stored["degrees_of_freedom"] = summary.degrees_of_freedom
     return summary
 
 
-def _series_type_a_summary(name: str, stored: dict):
-    values = parse_number_series(str(st.session_state.get(f"series_{name}", "")))
-    pooled_text = str(st.session_state.get(f"pooled_{name}", ""))
-    dof_text = str(st.session_state.get(f"pooled_dof_{name}", ""))
-    pooled = optional_number(pooled_text, f"de pooled estimate van {name}")
-    pooled_dof = optional_number(dof_text, f"de vrijheidsgraden van de pooled estimate van {name}")
+def _series_type_a_summary(name: str, stored: dict, point: int):
+    label = _point_label(name, point)
+    values = parse_number_series(str(st.session_state.get(series_key(name, point), "")))
+    pooled_text = str(st.session_state.get(pooled_key(name, point), ""))
+    dof_text = str(st.session_state.get(pooled_dof_key(name, point), ""))
+    pooled = optional_number(pooled_text, f"de pooled estimate van {label}")
+    pooled_dof = optional_number(dof_text, f"de vrijheidsgraden van de pooled estimate van {label}")
     if pooled is None:
         pooled_dof = None
     elif pooled_dof is None:
-        raise FormulaError(f"vul de vrijheidsgraden van de pooled estimate van {name} in")
+        raise FormulaError(f"vul de vrijheidsgraden van de pooled estimate van {label} in")
     of_mean = bool(st.session_state.get(f"sqrtn_{name}", True))
     summary = summarize_type_a(values, True if pooled is not None else of_mean, pooled, pooled_dof) if values else None
     if summary is None:
-        raise FormulaError(f"voer meetwaarden in voor {name}")
-    stored["series"] = str(st.session_state.get(f"series_{name}", ""))
+        raise FormulaError(f"voer meetwaarden in voor {label}")
+    stored["series"] = str(st.session_state.get(series_key(name, point), ""))
     stored["pooled"] = pooled_text.strip()
     stored["pooled_dof"] = dof_text.strip()
     stored["values"] = values
@@ -647,6 +865,7 @@ def _series_type_a_summary(name: str, stored: dict):
     stored["pooled_degrees"] = pooled_dof
     stored["direct_stdev"] = None
     stored["direct_count"] = None
+    stored["degrees_of_freedom"] = summary.degrees_of_freedom
     return summary
 
 
@@ -676,9 +895,7 @@ def assign_quantity_widgets(inputs: dict) -> None:
     typed_all: dict = {}
     for name, values in inputs.items():
         typed: dict = {}
-        for column in COLUMNS:
-            if column == "variabele":
-                continue
+        for column in point_field_names():
             raw = values.get(column, "")
             text = "" if raw is None else str(raw)
             if column == "type":
@@ -706,7 +923,83 @@ def clear_type_a_widgets() -> None:
             st.session_state.pop(key, None)
 
 
-def render_budget(model: ParsedModel, rows: list[dict]) -> tuple[Budget | None, str]:
+def clear_correlation_widgets() -> None:
+    for key in list(st.session_state.keys()):
+        if key.startswith("corr_"):
+            st.session_state.pop(key, None)
+
+
+def correlation_key(left: str, right: str) -> str:
+    return f"corr_{left}|{right}"
+
+
+def render_correlations(model: ParsedModel) -> tuple[dict[tuple[str, str], float], str]:
+    st.subheader("Correlaties")
+    names = model.quantities
+    if len(names) < 2:
+        st.caption("Correlatie kan worden ingevoerd zodra het model twee grootheden heeft.")
+        return {}, ""
+    st.caption(
+        "Vul de correlatiecoëfficiënt r in, van −1 tot 1. "
+        "0 betekent dat de grootheden ongecorreleerd zijn. "
+        "De waarde telt mee in het onzekerheidsbudget en in Monte Carlo. "
+        "Eén correlatie geldt voor alle meetpunten."
+    )
+    header = st.columns([2, 2, 1.2])
+    header[0].caption("Grootheid")
+    header[1].caption("Grootheid")
+    header[2].caption("r")
+    for index, left in enumerate(names):
+        for right in names[index + 1 :]:
+            label, other, field = st.columns([2, 2, 1.2])
+            with label:
+                st.markdown(quantity_html(left), unsafe_allow_html=True)
+            with other:
+                st.markdown(quantity_html(right), unsafe_allow_html=True)
+            with field:
+                key = correlation_key(left, right)
+                st.session_state.setdefault(key, "0")
+                st.text_input("r", key=key, label_visibility="collapsed")
+    try:
+        correlations = collect_correlations(model)
+        build_correlation_matrix(model.quantities, correlations)
+    except FormulaError as exc:
+        st.error(str(exc))
+        return {}, str(exc)
+    return correlations, ""
+
+
+def collect_correlations(model: ParsedModel) -> dict[tuple[str, str], float]:
+    found: dict[tuple[str, str], float] = {}
+    names = model.quantities
+    for index, left in enumerate(names):
+        for right in names[index + 1 :]:
+            text = str(st.session_state.get(correlation_key(left, right), "0"))
+            value = parse_correlation(text, left, right)
+            if value != 0:
+                found[(left, right)] = value
+    return found
+
+
+def parse_correlation(text: str, left: str, right: str) -> float:
+    cleaned = text.strip().replace(",", ".")
+    if not cleaned:
+        return 0.0
+    try:
+        value = float(cleaned)
+    except ValueError as exc:
+        raise FormulaError(f"de correlatie tussen {left} en {right} is geen getal") from exc
+    if not math.isfinite(value) or abs(value) > 1:
+        raise FormulaError(f"de correlatie tussen {left} en {right} moet tussen -1 en 1 liggen")
+    return value
+
+
+def render_budget(
+    model: ParsedModel,
+    rows: list[dict],
+    correlations: dict[tuple[str, str], float],
+    correlation_error: str,
+) -> tuple[Budget | None, str]:
     st.subheader("Onzekerheidsbudget")
     confidence = st.selectbox(
         "Betrouwbaarheidsniveau",
@@ -714,13 +1007,90 @@ def render_budget(model: ParsedModel, rows: list[dict]) -> tuple[Budget | None, 
         format_func=lambda value: {0.95: "95%", 0.99: "99%", 0.9545: "95,45% (k = 2 bij oneindig ν)"}[value],
         key="confidence",
     )
-    try:
-        budget = evaluate(model, [quantity_from_row(row) for row in rows], confidence)
-    except FormulaError as exc:
-        st.error(str(exc))
-        return None, str(exc)
+    if correlation_error:
+        return None, correlation_error
+    clamp_budget_point()
+    found = budgets_for(model, rows, correlations)
+    if point_count() > 1:
+        show_result_overview(found)
+    budget = found[selected_point() - 1]
+    if not isinstance(budget, Budget):
+        render_point_choice()
+        st.error(str(budget))
+        return None, str(budget)
     show_budget(budget)
     return budget, ""
+
+
+def selected_point() -> int:
+    count = point_count()
+    try:
+        point = int(st.session_state.get("budget_point", 1))
+    except (TypeError, ValueError):
+        point = 1
+    return min(count, max(1, point))
+
+
+def clamp_budget_point() -> None:
+    point = selected_point()
+    if st.session_state.get("budget_point") != point:
+        st.session_state.budget_point = point
+
+
+def render_point_choice() -> None:
+    count = point_count()
+    if count == 1:
+        return
+    clamp_budget_point()
+    st.selectbox(
+        "Meetpunt",
+        list(range(1, count + 1)),
+        format_func=lambda point: f"Meetpunt {point}",
+        key="budget_point",
+    )
+
+
+def budgets_for(model: ParsedModel, rows: list[dict], correlations: dict[tuple[str, str], float]) -> list:
+    confidence = float(st.session_state.get("confidence", 0.95))
+    found: list[Budget | FormulaError] = []
+    for point in range(1, point_count() + 1):
+        try:
+            found.append(
+                evaluate(
+                    model,
+                    [quantity_from_row(row, point) for row in rows],
+                    confidence,
+                    correlations,
+                )
+            )
+        except FormulaError as exc:
+            found.append(exc)
+    return found
+
+
+def show_result_overview(found: list) -> None:
+    unit = st.session_state.result_unit.strip()
+    suffix = f" {unit}" if unit else ""
+    rows = []
+    for point, item in enumerate(found, start=1):
+        if isinstance(item, Budget):
+            relative = "—" if item.relative is None else fmt(100 * item.relative) + " %"
+            rows.append(
+                [
+                    str(point),
+                    html.escape(fmt(item.nominal) + suffix),
+                    html.escape(fmt(item.combined) + suffix),
+                    html.escape(fmt_sig(item.expanded) + suffix),
+                    html.escape(relative),
+                ]
+            )
+        else:
+            rows.append([str(point), html.escape(str(item)), "—", "—", "—"])
+    st.html(
+        "<div style='max-width:760px'>"
+        + html_table(["Meetpunt", "Resultaat", "uc", "U", "relatieve uc"], rows)
+        + "</div>"
+    )
 
 
 def show_budget(budget: Budget) -> None:
@@ -729,40 +1099,36 @@ def show_budget(budget: Budget) -> None:
     metrics = st.columns(4)
     metrics[0].metric(budget.output, fmt(budget.nominal) + suffix)
     metrics[1].metric("standaardonzekerheid uc", fmt(budget.combined) + suffix)
-    metrics[2].metric("uitgebreide onzekerheid U", fmt(budget.expanded) + suffix)
+    metrics[2].metric("uitgebreide onzekerheid U", fmt_sig(budget.expanded) + suffix)
     relative = "—" if budget.relative is None else fmt(100 * budget.relative) + " %"
     metrics[3].metric("relatieve uc", relative)
     st.markdown(
         f"<p>{quantity_html(budget.output)} = {html.escape(fmt(budget.nominal))} "
-        f"± {html.escape(fmt(budget.expanded))}{html.escape(suffix)} "
+        f"± {html.escape(fmt_sig(budget.expanded))}{html.escape(suffix)} "
         f"(k = {html.escape(fmt(budget.coverage_factor))}, "
         f"{html.escape(fmt(100 * budget.confidence))} %, "
         f"ν<sub>eff</sub> = {html.escape(fmt(budget.degrees_of_freedom))})</p>",
         unsafe_allow_html=True,
     )
-    budget_rows = [
-        [
-            quantity_html(item.name),
-            html.escape(fmt(item.nominal)),
-            html.escape(item.unit),
-            "A" if item.kind == "A" else "B",
-            html.escape(item.distribution),
-            html.escape(item.conversion),
-            html.escape(fmt(item.standard_uncertainty)),
-            html.escape(fmt(item.degrees_of_freedom)),
-            html.escape(fmt(item.sensitivity)),
-            html.escape(fmt(item.product)),
-            html.escape(f"{item.share:.1f} %".replace(".", ",")),
-            html.escape(item.comment),
-        ]
-        for item in budget.contributions
-    ]
+    render_point_choice()
+    budget_rows = budget_table_rows(budget)
     st.html(
         html_table(
             ["Grootheid", "Waarde", "Eenheid", "Type", "Verdeling", "Omrekening", "u", "ν", "c", "c·u", "Aandeel", "Opmerking"],
             budget_rows,
         )
     )
+    if budget.correlation_terms:
+        term_rows = [
+            [
+                f"{quantity_html(term.left)} en {quantity_html(term.right)}",
+                html.escape(fmt(term.coefficient)),
+                html.escape(fmt(term.contribution)),
+            ]
+            for term in budget.correlation_terms
+        ]
+        st.html(html_table(["Paar", "r", "bijdrage aan uc²"], term_rows))
+        st.caption("Het aandeel telt de correlatie mee. Een negatief aandeel verkleint uc.")
     if budget.contributions:
         with st.expander("Gevoeligheidscoëfficiënten"):
             for item in budget.contributions:
@@ -775,28 +1141,41 @@ def show_budget(budget: Budget) -> None:
 De standaardonzekerheid van de uitkomst is
 
 $$
-u_c = \sqrt{\sum_i c_i^2 u^2(x_i)}, \quad c_i = \frac{\partial f}{\partial x_i}
+u_c^2 = \sum_i c_i^2 u_i^2 + 2 \sum_{i < j} c_i c_j u_i u_j r_{ij}, \quad c_i = \frac{\partial f}{\partial x_i}
 $$
 
-beoordeeld in de nominale waarden. De effectieve vrijheidsgraden volgen uit Welch–Satterthwaite:
+beoordeeld in de nominale waarden. Zonder ingevoerde correlatie is \(r_{ij} = 0\).
+De effectieve vrijheidsgraden volgen uit Welch–Satterthwaite:
 
 $$
 \nu_{\mathrm{eff}} = \frac{u_c^4}{\sum_i (c_i u_i)^4 / \nu_i}
 $$
 
+Die formule gebruikt de gecorreleerde \(u_c\) en de afzonderlijke bijdragen \(c_i u_i\).
+De onzekerheid van \(r\) zelf wordt niet meegenomen.
 De dekkingsfactor k is het tweezijdige kwantiel van de t-verdeling met die vrijheidsgraden.
 Bij oneindig veel vrijheidsgraden is dat het normale kwantiel.
 """
         )
 
 
-def render_monte_carlo(model: ParsedModel, rows: list[dict], budget: Budget | None) -> MonteCarloResult | None:
+def render_monte_carlo(
+    model: ParsedModel,
+    rows: list[dict],
+    budget: Budget | None,
+    correlations: dict[tuple[str, str], float],
+) -> MonteCarloResult | None:
     st.subheader("Monte Carlo")
     enabled = st.checkbox("Monte Carlo berekenen", key="mc_enabled")
     st.caption(
         "Extra berekening naast het GUM-budget. Elke grootheid wordt getrokken uit de gekozen verdeling, "
-        "en de formule wordt voor elke trekking uitgerekend. "
+        "met de ingevoerde correlaties. De formule wordt voor elke trekking uitgerekend. "
         "Het gemiddelde, de standaardafwijking en het interval komen uit die uitkomsten."
+        + (
+            f" Deze berekening gebruikt meetpunt {selected_point()}."
+            if point_count() > 1
+            else ""
+        )
     )
     if not enabled:
         return None
@@ -816,13 +1195,14 @@ def render_monte_carlo(model: ParsedModel, rows: list[dict], budget: Budget | No
         seed = int(st.number_input("Startwaarde", min_value=0, max_value=2**32 - 1, value=1, step=1, key="mc_seed"))
     st.caption("Dezelfde startwaarde geeft dezelfde trekking. Het betrouwbaarheidsniveau is dat van het budget.")
     try:
-        quantities = [quantity_from_row(row) for row in rows]
+        quantities = [quantity_from_row(row, selected_point()) for row in rows]
         result = cached_monte_carlo(
             st.session_state.formule,
             _quantity_signature(quantities),
             float(st.session_state.confidence),
             int(trials),
             seed,
+            _correlation_signature(correlations),
         )
     except FormulaError as exc:
         st.error(str(exc))
@@ -832,13 +1212,29 @@ def render_monte_carlo(model: ParsedModel, rows: list[dict], budget: Budget | No
 
 
 @st.cache_data(show_spinner="Monte Carlo berekenen…")
-def cached_monte_carlo(formula: str, signature: str, confidence: float, trials: int, seed: int) -> MonteCarloResult:
+def cached_monte_carlo(
+    formula: str,
+    signature: str,
+    confidence: float,
+    trials: int,
+    seed: int,
+    correlation_signature: str,
+) -> MonteCarloResult:
     quantities = []
     for record in json.loads(signature):
         if record.get("degrees_of_freedom") is None:
             record["degrees_of_freedom"] = math.inf
         quantities.append(QuantityInput(**record))
-    return monte_carlo(parse_model(formula), quantities, confidence, trials, seed)
+    correlations = {
+        (left, right): float(value)
+        for left, right, value in json.loads(correlation_signature)
+    }
+    return monte_carlo(parse_model(formula), quantities, confidence, trials, seed, correlations)
+
+
+def _correlation_signature(correlations: dict[tuple[str, str], float]) -> str:
+    items = [[left, right, value] for (left, right), value in sorted(correlations.items())]
+    return json.dumps(items)
 
 
 def _quantity_signature(quantities: list[QuantityInput]) -> str:
@@ -883,8 +1279,8 @@ def show_monte_carlo(result: MonteCarloResult, budget: Budget) -> None:
         f"<p>{quantity_html(result.output)} ligt tussen {html.escape(fmt(result.low))} en "
         f"{html.escape(fmt(result.high))}{html.escape(suffix)} "
         f"({html.escape(level)} %). "
-        f"GUM: {html.escape(fmt(budget.nominal - budget.expanded))} tot "
-        f"{html.escape(fmt(budget.nominal + budget.expanded))}{html.escape(suffix)} "
+        f"GUM: {html.escape(fmt_gum_bound(budget.nominal, budget.expanded, False))} tot "
+        f"{html.escape(fmt_gum_bound(budget.nominal, budget.expanded, True))}{html.escape(suffix)} "
         f"rond {html.escape(fmt(budget.nominal))}.</p>",
         unsafe_allow_html=True,
     )
@@ -903,7 +1299,7 @@ def show_monte_carlo(result: MonteCarloResult, budget: Budget) -> None:
     with st.expander("Rekenmethode"):
         st.markdown(
             """
-De trekkingen zijn onafhankelijk. Het midden van elke verdeling is de nominale waarde uit het budget.
+Zonder correlatie zijn de trekkingen onafhankelijk. Met een ingevoerde correlatie volgen de trekkingen die correlatie: bij normale verdelingen direct, en bij andere verdelingen via een normale copula, zodat de correlatie van de trekkingen gelijk is aan r. Het midden van elke verdeling is de nominale waarde uit het budget.
 
 - Bij een normale verdeling met oneindig veel vrijheidsgraden is de trekking normaal met standaardafwijking u.
 - Bij een normale verdeling of bij type A met eindige vrijheidsgraden wordt een t-verdeling met schaal u gebruikt.
@@ -976,34 +1372,87 @@ def _grouped(value: int) -> str:
     return f"{value:,}".replace(",", ".")
 
 
-def render_sweep(model: ParsedModel, rows: list[dict]) -> None:
+def render_sweep(
+    model: ParsedModel,
+    rows: list[dict],
+    correlations: dict[tuple[str, str], float],
+    correlation_error: str,
+) -> None:
     st.subheader("Verloop")
     if not model.quantities:
         st.caption("Deze formule heeft geen invoervariabele om te variëren.")
         return
     prepare_sweep(model, rows)
-    choice, start_box, stop_box = st.columns([2, 1, 1])
+    choice, what_box, start_box, stop_box = st.columns([1.7, 1.5, 1, 1])
     with choice:
         variable = st.selectbox("Invoervariabele", model.quantities, key="sweep_variable")
+    with what_box:
+        what_label = st.selectbox("Variëren", ["Waarde", "Onzekerheid"], key="sweep_what")
     with start_box:
         st.text_input("Van", key="sweep_from")
     with stop_box:
         st.text_input("Tot", key="sweep_to")
+    what = "onzekerheid" if what_label == "Onzekerheid" else "waarde"
+    if what == "onzekerheid":
+        varied_text = (
+            "De waarde blijft gelijk. Van en tot zijn de ingevoerde onzekerheid of halfbreedte."
+        )
+    else:
+        varied_text = (
+            "De ingevoerde onzekerheid blijft gelijk. "
+            "Hangt een waarde of onzekerheid van de gekozen grootheid af, dan wordt die in elk punt opnieuw berekend."
+        )
     st.caption(
         "De overige grootheden blijven op hun ingevulde waarde. "
-        "Hangt een waarde of onzekerheid van de gekozen grootheid af, dan wordt die in elk punt opnieuw berekend."
+        + varied_text
+        + " Ingevoerde correlaties blijven in elk punt gelden."
+        + (
+            f" De vaste grootheden komen uit meetpunt {selected_point()}."
+            if point_count() > 1
+            else ""
+        )
     )
+    if correlation_error:
+        st.error(correlation_error)
+        return
     try:
-        quantities = [quantity_from_row(row) for row in rows]
+        quantities = [quantity_from_row(row, selected_point()) for row in rows]
         start = parse_bound(st.session_state.sweep_from, "van")
         stop = parse_bound(st.session_state.sweep_to, "tot")
         step, points = range_points(start, stop)
-        curve = sweep(model, quantities, variable, start, stop, st.session_state.confidence)
-        table = sweep(model, quantities, variable, start, stop, st.session_state.confidence, points=points)
+        curve = sweep(
+            model,
+            quantities,
+            variable,
+            start,
+            stop,
+            st.session_state.confidence,
+            correlations=correlations,
+            what=what,
+        )
+        table = sweep(
+            model,
+            quantities,
+            variable,
+            start,
+            stop,
+            st.session_state.confidence,
+            points=points,
+            correlations=correlations,
+            what=what,
+        )
+        formula = uncertainty_function_latex(
+            model,
+            quantities,
+            variable,
+            st.session_state.confidence,
+            correlations,
+            what,
+        )
     except FormulaError as exc:
         st.error(str(exc))
         return
-    show_sweep(model, rows, variable, curve, table, step, start, stop)
+    show_sweep(model, rows, variable, curve, table, step, start, stop, formula, what)
 
 
 def prepare_sweep(model: ParsedModel, rows: list[dict]) -> None:
@@ -1023,7 +1472,7 @@ def prepare_sweep(model: ParsedModel, rows: list[dict]) -> None:
 
 def nominal_hint(model: ParsedModel, rows: list[dict], name: str) -> float | None:
     try:
-        budget = evaluate(model, [quantity_from_row(row) for row in rows], st.session_state.confidence)
+        budget = evaluate(model, [quantity_from_row(row, selected_point()) for row in rows], st.session_state.confidence)
     except FormulaError:
         budget = None
     if budget is not None:
@@ -1062,10 +1511,35 @@ def parse_bound(text: str, label: str) -> float:
     return value
 
 
-def show_sweep(model: ParsedModel, rows: list[dict], variable: str, curve, table, step: float, start: float, stop: float) -> None:
+def _flat(values: list[float]) -> bool:
+    if len(values) < 2:
+        return False
+    span = max(values) - min(values)
+    scale = max(1.0, max(abs(value) for value in values))
+    return span <= 1e-9 * scale
+
+
+def show_sweep(
+    model: ParsedModel,
+    rows: list[dict],
+    variable: str,
+    curve,
+    table,
+    step: float,
+    start: float,
+    stop: float,
+    formula: str,
+    what: str,
+) -> None:
     unit = unit_of(rows, variable)
     result_unit = st.session_state.result_unit.strip()
-    x_title = variable + (f" ({unit})" if unit else "")
+    if what == "onzekerheid":
+        row = next((item for item in rows if str(item["variabele"]) == variable), None)
+        distribution = str(row.get("verdeling", "")) if row else ""
+        axis_name = "halfbreedte" if distribution in {"Rechthoekig", "Driehoekig"} else "onzekerheid"
+        x_title = f"{axis_name} van {variable}" + (f" ({unit})" if unit else "")
+    else:
+        x_title = variable + (f" ({unit})" if unit else "")
     y_title = model.output + (f" ({result_unit})" if result_unit else "")
     u_title = f"U ({result_unit})" if result_unit else "uitgebreide onzekerheid U"
     frame = pd.DataFrame(
@@ -1091,6 +1565,29 @@ def show_sweep(model: ParsedModel, rows: list[dict], variable: str, curve, table
     )
     chart = alt.layer(result, uncertainty).resolve_scale(y="independent").properties(height=380)
     st.altair_chart(chart, width="stretch")
+    st.latex(formula)
+    if what == "onzekerheid":
+        subject = "de ingevoerde onzekerheid of halfbreedte"
+    else:
+        subject = "de waarde van de gekozen invoervariabele"
+    if r"\nu_" in formula:
+        st.caption(
+            f"Dit is de oranje lijn, de uitgebreide onzekerheid als functie van {subject}. "
+            "k is het tweezijdige kwantiel van de t-verdeling met de getoonde vrijheidsgraden."
+        )
+    else:
+        st.caption(f"Dit is de oranje lijn, de uitgebreide onzekerheid als functie van {subject}.")
+    if what == "waarde" and _flat(curve.expanded):
+        entered = ""
+        row = next((item for item in rows if str(item["variabele"]) == variable), None)
+        if row is not None:
+            entered = str(row.get(uncertainty_column(selected_point()), "")).strip()
+        fixed = f" De onzekerheid blijft {entered}." if entered else ""
+        st.caption(
+            "De oranje lijn is vlak, omdat die onzekerheid niet van de waarde afhangt."
+            + fixed
+            + " Kies Onzekerheid om de halfbreedte of de ingevoerde onzekerheid over Van–Tot te laten lopen."
+        )
     st.caption(
         f"Blauwe lijn: {model.output}. Oranje lijn: uitgebreide onzekerheid bij het gekozen betrouwbaarheidsniveau."
     )
@@ -1102,7 +1599,7 @@ def show_sweep(model: ParsedModel, rows: list[dict], variable: str, curve, table
             {
                 x_title: [fmt(value) for value in table.values],
                 y_title: [fmt(value) for value in table.nominals],
-                u_title: [fmt(value) for value in table.expanded],
+                u_title: [fmt_sig(value) for value in table.expanded],
             }
         ),
         hide_index=True,
@@ -1120,30 +1617,37 @@ def unit_of(rows: list[dict], name: str) -> str:
     return str(row.get("eenheid", "")).strip()
 
 
-def quantity_from_row(row: dict) -> QuantityInput:
+def quantity_from_row(row: dict, point: int = 1) -> QuantityInput:
     name = str(row["variabele"])
     kind = "A" if canonical_type(row["type"]) == "A" else "B"
     stored = st.session_state.measurements.get(name, {})
-    if kind == "A" and stored.get("error"):
-        raise FormulaError(str(stored["error"]))
+    bucket = point_bucket(stored, point)
+    point_error = (stored.get("error_by_point") or {}).get(point) or (stored.get("error") if point == 1 else None)
+    if kind == "A" and point_error:
+        raise FormulaError(str(point_error))
     direct = kind == "A" and type_a_method(name) == "s"
+    if kind == "A":
+        dof = bucket.get("degrees_of_freedom", math.inf)
+        dof = math.inf if dof is None else float(dof)
+    else:
+        dof = parse_dof(str(row.get("vrijheidsgraden", "∞")), name)
     return QuantityInput(
         name=name,
-        value_expression=str(row.get("waarde", "")),
+        value_expression=str(row.get(value_column(point), "")),
         unit=str(row.get("eenheid", "")),
         kind=kind,
         distribution=str(row.get("verdeling", "Normaal")),
-        uncertainty_expression=str(row.get("onzekerheid", "")),
+        uncertainty_expression=str(row.get(uncertainty_column(point), "")),
         coverage_factor=parse_positive(str(row.get("k", "2")), f"k van {name}", default=2.0),
-        degrees_of_freedom=parse_dof(str(row.get("vrijheidsgraden", "∞")), name),
+        degrees_of_freedom=dof,
         comment=str(row.get("opmerking", "")),
-        measurements=None if direct or kind != "A" else stored.get("values"),
+        measurements=None if direct or kind != "A" else bucket.get("values"),
         uncertainty_of_mean=bool(st.session_state.get(f"sqrtn_{name}", stored.get("of_mean", True))),
         use_mean_as_value=False if direct else bool(st.session_state.get(f"mean_{name}", stored.get("use_mean", True))),
-        pooled_stdev=None if direct else stored.get("pooled_stdev") if kind == "A" else None,
-        pooled_degrees_of_freedom=None if direct else stored.get("pooled_degrees") if kind == "A" else None,
-        direct_stdev=stored.get("direct_stdev") if direct else None,
-        direct_count=stored.get("direct_count") if direct else None,
+        pooled_stdev=None if direct else bucket.get("pooled_stdev") if kind == "A" else None,
+        pooled_degrees_of_freedom=None if direct else bucket.get("pooled_degrees") if kind == "A" else None,
+        direct_stdev=bucket.get("direct_stdev") if direct else None,
+        direct_count=bucket.get("direct_count") if direct else None,
     )
 
 
@@ -1172,7 +1676,7 @@ def parse_positive(text: str, label: str, default: float) -> float:
 
 
 def _clean_row(row: dict) -> dict:
-    cleaned = {column: "" if row.get(column) is None else str(row.get(column)) for column in COLUMNS if column != "variabele"}
+    cleaned = {column: "" if row.get(column) is None else str(row.get(column)) for column in point_field_names()}
     cleaned["type"] = canonical_type(cleaned.get("type", "B"))
     return cleaned
 
@@ -1181,6 +1685,97 @@ def fmt(value: float) -> str:
     if isinstance(value, float) and math.isinf(value):
         return "∞"
     return f"{value:.6g}".replace(".", ",")
+
+
+def round_sig(value: float, digits: int = 2) -> float:
+    if not math.isfinite(value) or value == 0:
+        return 0.0
+    number = abs(float(value))
+    exponent = math.floor(math.log10(number))
+    scale = 10 ** (exponent - digits + 1)
+    rounded = float(f"{(round(number / scale) * scale):.12g}")
+    return math.copysign(rounded, value)
+
+
+def fmt_sig(value: float, digits: int = 2) -> str:
+    """Round to a fixed number of significant figures, keeping trailing zeros."""
+    if isinstance(value, float) and math.isinf(value):
+        return "∞"
+    if not math.isfinite(value):
+        return "—"
+    if value == 0:
+        return "0"
+    rounded = round_sig(value, digits)
+    exponent = math.floor(math.log10(abs(rounded)))
+    if exponent >= digits - 1:
+        text = f"{abs(rounded):.0f}"
+    else:
+        text = f"{abs(rounded):.{digits - 1 - exponent}f}"
+    return ("-" if rounded < 0 else "") + text.replace(".", ",")
+
+
+def fmt_gum_bound(nominal: float, expanded: float, upper: bool) -> str:
+    shown = fmt_sig(expanded)
+    places = _decimal_places(shown) or 0
+    edge = nominal + (round_sig(expanded) if upper else -round_sig(expanded))
+    return _fmt_places(edge, places)
+
+
+def display_nominal(item) -> str:
+    text = item.entered_value.strip()
+    parsed = _typed_number(text)
+    if parsed is not None and abs(parsed - item.nominal) <= max(1e-9, abs(item.nominal) * 1e-9):
+        return text
+    return fmt(item.nominal)
+
+
+def display_standard(item) -> str:
+    places = _decimal_places(item.entered_uncertainty)
+    if item.kind == "A" or places is None:
+        return fmt(item.standard_uncertainty)
+    return _fmt_places(item.standard_uncertainty, places)
+
+
+def display_product(item) -> str:
+    places = _decimal_places(display_standard(item))
+    if places is None:
+        return fmt(item.product)
+    return _fmt_places(item.product, places)
+
+
+def _typed_number(text: str) -> float | None:
+    cleaned = text.strip().replace(" ", "")
+    if not re.fullmatch(r"[+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)", cleaned):
+        return None
+    try:
+        return float(cleaned.replace(",", "."))
+    except ValueError:
+        return None
+
+
+def _decimal_places(text: str) -> int | None:
+    body = text.strip().replace(" ", "").replace("%", "")
+    if not re.fullmatch(r"[+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)", body):
+        return None
+    if "," in body:
+        return len(body.split(",")[-1])
+    if "." in body:
+        return len(body.split(".")[-1])
+    return 0
+
+
+def _fmt_places(value: float, places: int) -> str:
+    if isinstance(value, float) and math.isinf(value):
+        return "∞"
+    if not math.isfinite(value):
+        return "—"
+    limit = places + 4
+    while places < limit:
+        text = f"{value:.{places}f}"
+        if abs(float(text) - value) <= max(1e-12, abs(value) * 1e-8):
+            return text.replace(".", ",")
+        places += 1
+    return fmt(value)
 
 
 def render_storage() -> None:
@@ -1219,17 +1814,29 @@ def measurement_payload() -> dict:
     return {
         "versie": 1,
         "naam": st.session_state.get("save_name", ""),
-        "formule": st.session_state.get("formule", ""),
+        "formule": current_formula_text(),
         "eenheid": st.session_state.get("result_unit", ""),
         "betrouwbaarheid": st.session_state.get("confidence", 0.95),
+        "aantal_meetpunten": point_count(),
         "grootheden": records_for_save(),
         "type_a": type_a_for_save(),
+        "correlaties": correlations_for_save(),
         "verloop": {
             "variabele": st.session_state.get("sweep_variable") or "",
+            "wat": st.session_state.get("sweep_what") or "Waarde",
             "van": st.session_state.get("sweep_from", ""),
             "tot": st.session_state.get("sweep_to", ""),
         },
     }
+
+
+def current_formula_text() -> str:
+    """Formula text, including an edit that is not yet copied into formule."""
+    generation = int(st.session_state.get("formula_generation") or 0)
+    component = st.session_state.get(f"formula_{generation}")
+    if isinstance(component, str):
+        return component
+    return str(st.session_state.get("formule", ""))
 
 
 def open_uploaded_measurement(upload) -> None:
@@ -1252,6 +1859,12 @@ def apply_payload(payload: dict) -> None:
     rows = payload.get("grootheden") or []
     st.session_state.inputs = {str(row["variabele"]): _clean_row(row) for row in rows}
     st.session_state.result_unit = str(payload.get("eenheid", ""))
+    try:
+        count = int(payload.get("aantal_meetpunten", 1))
+    except (TypeError, ValueError):
+        count = 1
+    st.session_state.aantal_meetpunten = min(MAX_POINTS, max(1, count))
+    st.session_state.budget_point = 1
     confidence = payload.get("betrouwbaarheid", 0.95)
     if confidence in (0.95, 0.99, 0.9545):
         st.session_state.confidence = confidence
@@ -1284,6 +1897,29 @@ def apply_payload(payload: dict) -> None:
             "use_mean": bool(item.get("use_mean", True)),
             "of_mean": bool(item.get("of_mean", True)),
         }
+        for point in range(2, MAX_POINTS + 1):
+            extra_series = str(item.get(f"series_{point}") or "")
+            extra_values = [float(value) for value in item.get(f"values_{point}", [])]
+            if not extra_series and extra_values:
+                extra_series = "\n".join(fmt(value) for value in extra_values)
+            extra_pooled = str(item.get(f"pooled_{point}") or "")
+            extra_dof = str(item.get(f"pooled_dof_{point}") or "")
+            extra_stdev = str(item.get(f"stdev_{point}") or "")
+            extra_count = str(item.get(f"count_{point}") or "")
+            measurements[str(name)].setdefault("extra", {})[str(point)] = {
+                "filename": str(item.get(f"filename_{point}") or ""),
+                "values": extra_values,
+                "series": extra_series,
+                "pooled": extra_pooled,
+                "pooled_dof": extra_dof,
+                "stdev": extra_stdev,
+                "count": extra_count,
+            }
+            st.session_state[series_key(name, point)] = extra_series
+            st.session_state[pooled_key(name, point)] = extra_pooled
+            st.session_state[pooled_dof_key(name, point)] = extra_dof
+            st.session_state[stdev_key(name, point)] = extra_stdev
+            st.session_state[count_key(name, point)] = extra_count
         st.session_state[f"series_{name}"] = series
         st.session_state[f"pooled_{name}"] = pooled
         st.session_state[f"pooled_dof_{name}"] = pooled_dof
@@ -1294,9 +1930,17 @@ def apply_payload(payload: dict) -> None:
         st.session_state[f"sqrtn_{name}"] = bool(item.get("of_mean", True))
         st.session_state.csv_generation[str(name)] = st.session_state.csv_generation.get(str(name), 0) + 1
     st.session_state.measurements = measurements
+    clear_correlation_widgets()
+    for item in payload.get("correlaties") or []:
+        left = str(item.get("links") or "")
+        right = str(item.get("rechts") or "")
+        if left and right:
+            st.session_state[correlation_key(left, right)] = str(item.get("r") or "0")
     verloop = payload.get("verloop") or {}
     variable = str(verloop.get("variabele") or "")
     st.session_state.sweep_variable = variable or None
+    what = str(verloop.get("wat") or "Waarde")
+    st.session_state.sweep_what = what if what in {"Waarde", "Onzekerheid"} else "Waarde"
     st.session_state.sweep_from = str(verloop.get("van", ""))
     st.session_state.sweep_to = str(verloop.get("tot", ""))
     st.session_state.sweep_bounds_for = variable or None
@@ -1305,44 +1949,93 @@ def apply_payload(payload: dict) -> None:
 
 
 def records_for_save() -> list[dict]:
-    frame = st.session_state.get("quantity_base")
-    if isinstance(frame, pd.DataFrame) and len(frame):
-        return [
-            {"variabele": str(row["variabele"]), **_clean_row(row)}
-            for row in frame.to_dict("records")
-        ]
-    return [
-        {"variabele": name, **values}
-        for name, values in st.session_state.get("inputs", {}).items()
-    ]
+    """Read the quantity fields from the widgets, so the latest edit is stored."""
+    try:
+        names = parse_model(current_formula_text()).quantities
+    except FormulaError:
+        names = []
+    inputs = st.session_state.get("inputs", {})
+    if not names:
+        frame = st.session_state.get("quantity_base")
+        if isinstance(frame, pd.DataFrame) and len(frame):
+            names = [str(row["variabele"]) for row in frame.to_dict("records")]
+        else:
+            names = list(inputs)
+    typed_all = st.session_state.get("quantity_typed", {})
+    rows = []
+    for name in names:
+        saved = inputs.get(name, {})
+        typed = typed_all.get(name, {}) if isinstance(typed_all, dict) else {}
+        values = {}
+        for column in point_field_names():
+            key = field_key(name, column)
+            if key in st.session_state:
+                raw = st.session_state[key]
+            elif column in typed:
+                raw = typed[column]
+            else:
+                raw = saved.get(column, "")
+            values[column] = "" if raw is None else str(raw)
+        values["type"] = canonical_type(values.get("type", "B"))
+        if not str(values.get("k", "")).strip():
+            values["k"] = "2"
+        rows.append({"variabele": name, **values})
+    return rows
 
 
 def type_a_for_save() -> dict:
     stored_sets = {}
     for name, stored in st.session_state.get("measurements", {}).items():
-        series = str(st.session_state.get(f"series_{name}", stored.get("series") or ""))
-        pooled = str(st.session_state.get(f"pooled_{name}", stored.get("pooled") or ""))
-        pooled_dof = str(st.session_state.get(f"pooled_dof_{name}", stored.get("pooled_dof") or ""))
-        stdev_text = str(st.session_state.get(f"stdev_{name}", stored.get("stdev") or ""))
-        count_text = str(st.session_state.get(f"count_{name}", stored.get("count") or ""))
-        values = stored.get("values") or []
         method = type_a_method(name)
-        if not any((values, series.strip(), pooled.strip(), stdev_text.strip(), count_text.strip(), stored.get("filename"))):
-            continue
-        stored_sets[name] = {
+        record = {
             "filename": stored.get("filename") or "",
             "column": stored.get("column"),
-            "values": [float(value) for value in values],
-            "series": series,
-            "pooled": pooled,
-            "pooled_dof": pooled_dof,
             "method": method,
-            "stdev": stdev_text,
-            "count": count_text,
             "use_mean": bool(st.session_state.get(f"mean_{name}", stored.get("use_mean", True))),
             "of_mean": bool(st.session_state.get(f"sqrtn_{name}", stored.get("of_mean", True))),
         }
+        filled = False
+        for point in range(1, MAX_POINTS + 1):
+            bucket = point_bucket(stored, point)
+            series = str(st.session_state.get(series_key(name, point), bucket.get("series") or ""))
+            pooled = str(st.session_state.get(pooled_key(name, point), bucket.get("pooled") or ""))
+            pooled_dof = str(st.session_state.get(pooled_dof_key(name, point), bucket.get("pooled_dof") or ""))
+            stdev_text = str(st.session_state.get(stdev_key(name, point), bucket.get("stdev") or ""))
+            count_text = str(st.session_state.get(count_key(name, point), bucket.get("count") or ""))
+            try:
+                values = parse_number_series(series) if series.strip() else list(bucket.get("values") or [])
+            except FormulaError:
+                values = list(bucket.get("values") or [])
+            filename = str(bucket.get("filename") or "")
+            if not any((values, series.strip(), pooled.strip(), stdev_text.strip(), count_text.strip(), filename)):
+                continue
+            filled = True
+            suffix = "" if point == 1 else f"_{point}"
+            record[f"filename{suffix}"] = filename
+            record[f"values{suffix}"] = [float(value) for value in values]
+            record[f"series{suffix}"] = series
+            record[f"pooled{suffix}"] = pooled
+            record[f"pooled_dof{suffix}"] = pooled_dof
+            record[f"stdev{suffix}"] = stdev_text
+            record[f"count{suffix}"] = count_text
+        if filled:
+            stored_sets[name] = record
     return stored_sets
+
+
+def correlations_for_save() -> list[dict]:
+    try:
+        names = parse_model(current_formula_text()).quantities
+    except FormulaError:
+        names = [str(row["variabele"]) for row in records_for_save()]
+    stored = []
+    for index, left in enumerate(names):
+        for right in names[index + 1 :]:
+            text = str(st.session_state.get(correlation_key(left, right), "0")).strip()
+            if text in {"", "0", "0.0", "0,0"}:
+                continue
+            stored.append({"links": left, "rechts": right, "r": text})
+    return stored
 
 
 def download_filename(name: str) -> str:
@@ -1517,6 +2210,26 @@ def _finish_formula(text: str) -> str:
     return text.replace("\uE000", " ")
 
 
+def budget_table_rows(budget: Budget) -> list[list[str]]:
+    return [
+        [
+            quantity_html(item.name),
+            html.escape(display_nominal(item)),
+            html.escape(item.unit),
+            "A" if item.kind == "A" else "B",
+            html.escape(item.distribution),
+            html.escape(item.conversion),
+            html.escape(display_standard(item)),
+            html.escape(fmt(item.degrees_of_freedom)),
+            html.escape(fmt(item.sensitivity)),
+            html.escape(display_product(item)),
+            html.escape(f"{item.share:.1f} %".replace(".", ",")),
+            html.escape(item.comment),
+        ]
+        for item in budget.contributions
+    ]
+
+
 def html_table(headers: list[str], rows: list[list[str]]) -> str:
     head = "".join(f"<th>{html.escape(title)}</th>" for title in headers)
     body = []
@@ -1567,64 +2280,75 @@ def word_document(
         "<h1>Meetonzekerheid</h1>",
         f"<p><b>Formule</b><br>{formula_html}</p>",
     ]
-    if budget is not None:
-        suffix = f" {html.escape(unit)}" if unit else ""
-        sections.append(
-            f"<p><b>Resultaat</b><br>{quantity_html(budget.output)} = "
-            f"{html.escape(fmt(budget.nominal))} ± {html.escape(fmt(budget.expanded))}{suffix}"
-            f" (k = {html.escape(fmt(budget.coverage_factor))}, "
-            f"{html.escape(fmt(100 * budget.confidence))} %, "
-            f"ν<sub>eff</sub> = {html.escape(fmt(budget.degrees_of_freedom))})</p>"
-        )
+    found: list = []
+    if model is not None and rows:
+        try:
+            found = budgets_for(model, rows, collect_correlations(model))
+        except FormulaError as exc:
+            if budget is not None:
+                found = [budget]
+            elif not error:
+                error = str(exc)
+    elif budget is not None:
+        found = [budget]
+    suffix = f" {html.escape(unit)}" if unit else ""
+    if found:
+        lines = []
+        for point, item in enumerate(found, start=1):
+            label = f"Meetpunt {point}: " if len(found) > 1 else ""
+            if isinstance(item, Budget):
+                lines.append(
+                    f"{label}{quantity_html(item.output)} = "
+                    f"{html.escape(fmt(item.nominal))} ± {html.escape(fmt_sig(item.expanded))}{suffix}"
+                    f" (k = {html.escape(fmt(item.coverage_factor))}, "
+                    f"{html.escape(fmt(100 * item.confidence))} %, "
+                    f"ν<sub>eff</sub> = {html.escape(fmt(item.degrees_of_freedom))})"
+                )
+            else:
+                lines.append(f"{label}{html.escape(str(item))}")
+        sections.append("<p><b>Resultaat</b><br>" + "<br>".join(lines) + "</p>")
     elif error:
         sections.append(f"<p><b>Resultaat</b><br>{html.escape(error)}</p>")
-    quantity_rows = [
-        [
-            quantity_html(str(row.get("variabele", ""))),
-            html.escape(str(row.get("omschrijving", "") or "")),
-            html.escape(str(row.get("waarde", "") or "")),
-            html.escape(str(row.get("eenheid", "") or "")),
-            html.escape(str(row.get("type", "") or "")),
-            html.escape(str(row.get("verdeling", "") or "")),
-            html.escape(str(row.get("onzekerheid", "") or "")),
-            html.escape(str(row.get("k", "") or "")),
-            html.escape(str(row.get("vrijheidsgraden", "") or "")),
-            html.escape(str(row.get("opmerking", "") or "")),
-        ]
-        for row in rows
-    ]
+    count = point_count()
+    _widths, headers, fields = quantity_layout(count)
+    quantity_rows = []
+    for row in rows:
+        cells = [quantity_html(str(row.get("variabele", "")))]
+        for column, _label, _kind in fields:
+            cells.append(html.escape(str(row.get(column, "") or "")))
+        quantity_rows.append(cells)
     sections.append("<h2>Grootheden</h2>")
-    sections.append(
-        html_table(
-            ["Variabele", "Omschrijving", "Waarde", "Eenheid", "Type", "Verdeling", "Onzekerheid", "k", "Vrijheidsgraden", "Opmerking"],
-            quantity_rows,
-        )
-    )
-    if budget is not None:
-        budget_rows = [
-            [
-                quantity_html(item.name),
-                html.escape(fmt(item.nominal)),
-                html.escape(item.unit),
-                "A" if item.kind == "A" else "B",
-                html.escape(item.distribution),
-                html.escape(item.conversion),
-                html.escape(fmt(item.standard_uncertainty)),
-                html.escape(fmt(item.degrees_of_freedom)),
-                html.escape(fmt(item.sensitivity)),
-                html.escape(fmt(item.product)),
-                html.escape(f"{item.share:.1f} %".replace(".", ",")),
-                html.escape(item.comment),
-            ]
-            for item in budget.contributions
-        ]
-        sections.append("<h2>Onzekerheidsbudget</h2>")
-        sections.append(
-            html_table(
-                ["Grootheid", "Waarde", "Eenheid", "Type", "Verdeling", "Omrekening", "u", "ν", "c", "c·u", "Aandeel", "Opmerking"],
-                budget_rows,
+    sections.append(html_table(headers, quantity_rows))
+    reported = [item for item in found if isinstance(item, Budget)]
+    if reported:
+        if model is not None and len(model.quantities) >= 2:
+            pair_rows = []
+            for index, left in enumerate(model.quantities):
+                for right in model.quantities[index + 1 :]:
+                    text = str(st.session_state.get(correlation_key(left, right), "0")).strip() or "0"
+                    if text in {"0", "0.0", "0,0"}:
+                        continue
+                    pair_rows.append(
+                        [
+                            quantity_html(left),
+                            quantity_html(right),
+                            html.escape(text),
+                        ]
+                    )
+            if pair_rows:
+                sections.append("<h2>Correlaties</h2>")
+                sections.append(html_table(["Grootheid", "Grootheid", "r"], pair_rows))
+        for point, item in enumerate(found, start=1):
+            if not isinstance(item, Budget):
+                continue
+            heading = "Onzekerheidsbudget" if len(found) == 1 else f"Onzekerheidsbudget, meetpunt {point}"
+            sections.append(f"<h2>{heading}</h2>")
+            sections.append(
+                html_table(
+                    ["Grootheid", "Waarde", "Eenheid", "Type", "Verdeling", "Omrekening", "u", "ν", "c", "c·u", "Aandeel", "Opmerking"],
+                    budget_table_rows(item),
+                )
             )
-        )
     if monte_carlo_result is not None:
         suffix = f" {html.escape(unit)}" if unit else ""
         sections.append("<h2>Monte Carlo</h2>")
